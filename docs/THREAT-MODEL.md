@@ -91,6 +91,31 @@ devices. It does not assume a targeted, well-resourced physical attacker.
   emulated purely in software (QEMU TCG) still can. Guest-to-host
   traffic also needs separate review. Tightening access selectively is a
   site-specific change.
+- **Odysseus.** `tkoc odysseus on` is the narrow alternative to `tkoc vm net
+  on` for one Docker Compose stack. It lets `docker0`, which image builds use,
+  and the Odysseus compose network's bridges, named one by one, open
+  connections out and receive the replies. Nothing may open a connection in to
+  them, and every other guest bridge stays blocked. While it is on, a plain
+  `docker run` on `docker0` gets the same egress. Container DNS normally leaves
+  through the forward chain too, so a lockdown tier's resolver pin, which sits
+  on the output chain, does not cover it.
+  Container-to-host traffic, such as Odysseus calling a model server on this
+  machine, arrives on the input chain. `on` opens it for the same bridges and
+  only for the listed TCP ports: Ollama's 11434 and the llama-servers llamakit
+  reports, or `--models`. Any service a container on those bridges can reach on
+  those ports is then reachable, so the list should stay limited to model
+  servers; the LAN matches none of it. A policy installed before this block
+  existed gets it, inert, the next time the network half changes. `off` closes
+  both, live connections included, and stops the stack. Re-applying a firewall
+  tier closes them too.
+- **Local model servers (`tkoc llama`).** Each llama-server listens on
+  127.0.0.1 unless told otherwise. `serve --docker` and `serve --lan` make it
+  listen on every interface. `--docker` has no API key and relies on this
+  policy's default-deny input to keep the LAN out; Odysseus gets in only
+  through the model-port rule `tkoc odysseus on` adds. With the firewall off,
+  a `--docker` server is open to the LAN. `--lan` adds an API key, sent over
+  plain HTTP, and still needs an inbound rule this policy does not provide.
+  `tkoc llama` never changes the firewall, and refuses to run as root.
 - **Container-published ports.** A container runtime inserts its own DNAT rules,
   which bypass expectations set by the host firewall. `tkoc uav show containers`
   reports what is published and flags anything bound to all interfaces, but does

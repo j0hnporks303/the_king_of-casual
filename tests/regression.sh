@@ -89,6 +89,7 @@ help_scripts=(
   tools/network-learn.sh tools/network-profile.sh tools/network-watch.sh
   tools/update.sh tools/uninstall.sh tools/uav.sh tools/linker.sh
   tools/pgp.sh tools/downlock.sh tools/killall.sh tools/vm-net.sh tools/vm-host.sh
+  tools/odysseus.sh tools/llama.sh
   stages/00-base.sh stages/40-hardening.sh stages/45-wireguard.sh
   stages/50-antivirus.sh stages/55-privacy.sh stages/60-ricing.sh
 )
@@ -184,6 +185,16 @@ ssh_tier="$(render_tier ssh TKOC_LAN_NOISE TKOC_IPV6_OFF TKOC_SSH_ALLOW)"
 grep -qE '^\s+ip saddr \$SSH_SOURCE tcp dport 22' "$ssh_tier" \
   || fail "the SSH marker did not render the carve-out"
 pass "inbound SSH is closed unless the carve-out marker is enabled"
+
+# The Odysseus blocks (forward, and model ports on input) are only ever made
+# live by `tkoc odysseus on`; no tier may render them open.
+for tier in "$vanilla" "$strong" "$lockdown"; do
+  grep -qE '^\s+(iifname|oifname) \{ "docker0"' "$tier" && fail "a tier opened the Odysseus block"
+done
+for tier in "$vanilla" "$strong" "$lockdown"; do
+  grep -q '^        # TKOC_ODYSSEUS_HOST_BEGIN$' "$tier" || fail "a tier is missing the Odysseus model-port block"
+done
+pass "no tier opens the Odysseus blocks, and every tier carries both"
 
 # DoT is dropped at lockdown unless it was asked for, and when it is, the
 # carve-out reaches the pinned resolvers only and comes before the 853 drop.

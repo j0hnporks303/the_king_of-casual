@@ -26,7 +26,9 @@
 #   TKOC_WG_ALLOW     wireguard stage       inbound WireGuard UDP
 #
 # The VM block between TKOC_VM_NET_BEGIN/END is rewritten in place by
-# `tkoc vm net on|off`; it is not a tier marker.
+# `tkoc vm net on|off`, and the Odysseus blocks between TKOC_ODYSSEUS_BEGIN/END
+# (forward chain) and TKOC_ODYSSEUS_HOST_BEGIN/END (input chain) by
+# `tkoc odysseus on|off`. None of them is a tier marker.
 #
 # Deployment (all handled by `tkoc firewall <tier>`; shown for manual review):
 #   1. Validate: nft --check --file /etc/nftables/tkoc.nft
@@ -70,6 +72,7 @@ table inet tkoc_host {
     counter forward_invalid       { }
     counter forward_ipv6_blocked  { }
     counter forward_guest_new     { }
+    counter forward_odysseus      { }
     counter forward_dropped       { }
 
     counter output_invalid      { }
@@ -144,6 +147,20 @@ table inet tkoc_host {
 # TKOC_SSH_ALLOW:         ip saddr $SSH_SOURCE tcp dport 22 ct state new limit rate 10/minute burst 5 packets counter name input_ssh_accepted accept
 # TKOC_WG_ALLOW:         udp dport $WG_PORT counter name input_wg_accepted accept
 
+        # TKOC_ODYSSEUS_HOST_BEGIN
+        # Odysseus calling model servers on this machine: Ollama, or the
+        # llama-servers llamakit makes. While off, as here, this rule is inert
+        # and the drop below covers that traffic. `tkoc odysseus on` makes it
+        # live for the same bridges as the forward block, and only for the TCP
+        # ports it lists. Nothing from the LAN can match, since the rule names
+        # the Odysseus bridges, and a model server must still listen beyond
+        # 127.0.0.1 to be reached at all.
+        #
+        # This whole block is rewritten by `tkoc odysseus on|off`; do not
+        # hand-edit between the BEGIN/END markers.
+# TKOC_ODYSSEUS_OFF:         iifname { "docker0" } tcp dport { 11434 } counter accept
+        # TKOC_ODYSSEUS_HOST_END
+
         # Log only a bounded sample, then count and drop every unmatched packet.
         limit rate 5/second burst 10 packets log prefix "tkoc input drop: " flags all
         counter name input_dropped drop
@@ -154,6 +171,22 @@ table inet tkoc_host {
 
         ct state invalid counter name forward_invalid drop
 # TKOC_IPV6_OFF:         meta nfproto ipv6 counter name forward_ipv6_blocked drop
+        # TKOC_ODYSSEUS_BEGIN
+        # Odysseus, a Docker Compose stack. While off, as here, these rules are
+        # inert and the VM guard below blocks every Docker bridge. `tkoc
+        # odysseus on` makes them live for docker0, which image builds use, and
+        # for the Odysseus compose network's own bridges, listed by name.
+        # Containers there may open connections out and get the replies back.
+        # Nothing may open a connection to them, so ports published to the LAN
+        # stay unreachable. The block sits above the VM guard so it is evaluated
+        # first, and every other guest bridge stays blocked. Reapplying a
+        # firewall tier returns it to off.
+        #
+        # This whole block is rewritten by `tkoc odysseus on|off`; do not
+        # hand-edit between the BEGIN/END markers.
+# TKOC_ODYSSEUS_OFF:         iifname { "docker0" } counter name forward_odysseus accept
+# TKOC_ODYSSEUS_OFF:         oifname { "docker0" } ct state established,related accept
+        # TKOC_ODYSSEUS_END
         # TKOC_VM_NET_BEGIN
         # TKOC_VM_GUARD
         # Block guest traffic before the established-flow rule. Otherwise an

@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""Run llama-server for this folder's model with config.json and persona.md.
+
+  ./serve.py             run the server in the foreground (Ctrl-C stops it)
+  ./serve.py --dry-run   show which llama-server and device it would use, and the full command
+
+Normally `tkoc llama serve <name>` (or `llamakit serve <name>`) runs this in the background through systemd.
+
+With "llama_server": "auto" (the default) it checks every llama-server on this machine,
+including the one Ollama ships, and runs the first one that can use a GPU.
+LLAMA_SERVER=/path/to/llama-server overrides that for one run.
+"""
+from __future__ import annotations
+
+import glob
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+TEMPLATE = HERE / "chat-template.jinja"   # the model's chat template plus the lines that apply persona.md
+SAMPLING_FLAGS = {
+    "temperature": "--temp",
+    "top_p": "--top-p",
+    "top_k": "--top-k",
+    "min_p": "--min-p",
+    "repeat_penalty": "--repeat-penalty",
+    "presence_penalty": "--presence-penalty",
+}
+
+
+def die(message: str):
+    sys.exit(f"serve.py: {message}")
+
+
+def warn(message: str):
+    print(f"serve.py: {message}", file=sys.stderr)
+
+
+def gpu_devices(binary: str, env: dict) -> list[str] | None:
+    """The GPU devices this llama-server build can use ([] = CPU only), or None if it won't run."""
+    try:
+        result = subprocess.run([binary, "--list-devices"], env=env, capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    output = result.stdout + result.stderr
+    if "Available devices:" not in output:
+        return None
+    listing = output.split("Available devices:", 1)[1]
+    return [line.strip() for line in listing.splitlines() if re.match(r"\s+\S+: ", line)]
+
+
+def candidates() -> list[tuple[str, dict]]:
+    """(binary, extra environment) for each llama-server build here, in the order to try them."""
+    found, seen = [], set()
+
+    def add(binary: str, extra: dict | None = None):
+        extra = extra or {}
+        key = (os.path.realpath(binary), tuple(sorted(extra.items())))
+        if os.path.isfile(binary) and os.access(binary, os.X_OK) and key not in seen:
+            seen.add(key)
+            found.append((binary, extra))
+
+    dirs = os.environ.get("PATH", "").split(os.pathsep) + [str(Path.home() / ".local/bin"), "/usr/local/bin", "/usr/bin"]
+    for d in dirs:
+        if d:
+            add(os.path.join(d, "llama-server"))
+    # Ollama ships its own llama-server. Its GPU backends sit in subfolders and only load when asked for.
+    for root in ("/usr/local/lib/ollama", "/usr/lib/ollama", str(Path.home() / ".local/lib/ollama")):
+        newest_first = lambda p: [int(n) for n in re.findall(r"\d+", Path(p).parent.name)]  # noqa: E731
+        backends = sorted(glob.glob(f"{root}/cuda_v*/libggml-cuda.so"), key=newest_first, reverse=True)
+        backends += glob.glob(f"{root}/vulkan/libggml-vulkan.so") + glob.glob(f"{root}/rocm*/libggml-hip.so")
+        for lib in backends:
+            add(os.path.join(root, "llama-server"), {"GGML_BACKEND_PATH": lib})
+        add(os.path.join(root, "llama-server"))
+    return found
+
+
+def pick_server(cfg: dict) -> tuple[str, dict, list[str]]:
+    """(binary, extra environment, GPU devices) to run."""
+    user_env = cfg.get("env") or {}
+    wanted = os.environ.get("LLAMA_SERVER") or cfg.get("llama_server") or "auto"
+    if wanted != "auto":
+        binary = shutil.which(wanted) or wanted
+        devices = gpu_devices(binary, {**os.environ, **user_env})
+        if devices is None:
+            die(f"can't run {wanted}")
+        return binary, {}, devices
+    fallback = None
+    for binary, extra in candidates():
+        devices = gpu_devices(binary, {**os.environ, **extra, **user_env})
+        if devices:
+            return binary, extra, devices
+        if devices == [] and fallback is None:
+            fallback = (binary, extra, [])
+    if fallback:
+        return fallback
+    die('no llama-server found. Install one with `tkoc llama update`, or set "llama_server" in config.json')
+
+
+def persona() -> str:
+    path = HERE / "persona.md"
+    return path.read_text().strip() if path.exists() else ""
+
+
+def build_args(cfg: dict, help_text: str) -> list[str]:
+    def supported(flag: str) -> bool:
+        if flag in help_text:
+            return True
+        warn(f"this llama-server has no {flag}, so that setting is skipped")
+        return False
+
+    args = []
+    if cfg.get("model"):
+        if not os.path.exists(cfg["model"]):
+            die(f"the model file is gone: {cfg['model']}\n"
+                "  If it was an Ollama model you removed, pull it again and rebuild this folder:\n"
+                "  tkoc llama new <model> -o <this folder> --force")
+        args += ["--model", cfg["model"]]
+    elif cfg.get("hf_repo"):
+        args += ["--hf-repo", cfg["hf_repo"]]
+    else:
+        die('config.json needs "model" (a .gguf file) or "hf_repo"')
+    if cfg.get("mmproj"):
+        if not os.path.exists(cfg["mmproj"]):
+            die(f"the vision projector file is gone: {cfg['mmproj']} (set \"mmproj\" to null to run without it)")
+        args += ["--mmproj", cfg["mmproj"]]
+    args += ["--alias", cfg["alias"], "--host", cfg.get("host") or "127.0.0.1", "--port", str(cfg["port"])]
+    for key, flag in (("ctx_size", "--ctx-size"), ("gpu_layers", "--n-gpu-layers")):
+        if cfg.get(key) not in (None, "auto"):
+            args += [flag, str(cfg[key])]
+    for key, value in (cfg.get("sampling") or {}).items():
+        if key not in SAMPLING_FLAGS:
+            die(f"unknown sampling setting {key!r} in config.json (known: {', '.join(SAMPLING_FLAGS)})")
+        if value is not None:
+            args += [SAMPLING_FLAGS[key], str(value)]
+
+    # persona.md: the chat template adds it to any chat that doesn't bring its own system prompt.
+    kwargs = dict(cfg.get("chat_template_kwargs") or {})
+    text = persona()
+    if TEMPLATE.exists() and supported("--chat-template-file"):
+        args += ["--chat-template-file", str(TEMPLATE)]
+        if text:
+            kwargs["llamakit_persona"] = text
+    elif text and supported("--webui-config"):
+        # No template to wrap (a Hugging Face model not downloaded when this folder was made), so offer
+        # the persona to the web page as its default system prompt instead.
+        args += ["--webui-config", json.dumps({"systemMessage": text}, ensure_ascii=False)]
+    if kwargs and supported("--chat-template-kwargs"):
+        args += ["--chat-template-kwargs", json.dumps(kwargs, ensure_ascii=False)]
+
+    minutes = cfg.get("sleep_after_idle_minutes")
+    if minutes and supported("--sleep-idle-seconds"):
+        args += ["--sleep-idle-seconds", str(int(float(minutes) * 60))]
+    if cfg.get("api_key"):
+        args += ["--api-key", cfg["api_key"]]
+    return args + [str(a) for a in cfg.get("extra_args") or []]
+
+
+def main():
+    flags = sys.argv[1:]
+    if any(f in ("-h", "--help") for f in flags):
+        print(__doc__.strip())
+        return
+    dry_run = any(f in ("-n", "--dry-run") for f in flags)
+    cfg = json.loads((HERE / "config.json").read_text())
+    binary, extra, devices = pick_server(cfg)
+    env = {**os.environ, **extra, **(cfg.get("env") or {})}
+    help_run = subprocess.run([binary, "--help"], env=env, capture_output=True, text=True, timeout=60)
+    args = build_args(cfg, help_run.stdout + help_run.stderr)
+    host = cfg.get("host") or "127.0.0.1"
+    shown_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
+    device = ", ".join(devices) if devices else "CPU only: no llama-server here can use a GPU, so big models will be slow"
+    print(f"model:        {cfg['name']}", file=sys.stderr)
+    print(f"llama-server: {binary}" + "".join(f"  ({k}={v})" for k, v in extra.items()), file=sys.stderr)
+    print(f"device:       {device}", file=sys.stderr)
+    print(f"address:      http://{shown_host}:{cfg['port']}  (OpenAI API at /v1, model name \"{cfg['alias']}\")",
+          file=sys.stderr)
+    if dry_run:
+        env_prefix = [f"{k}={v}" for k, v in {**extra, **(cfg.get('env') or {})}.items()]
+        print(shlex.join(env_prefix + [binary] + args))
+        return
+    sys.stderr.flush()
+    os.execve(binary, [binary] + args, env)
+
+
+if __name__ == "__main__":
+    main()

@@ -324,6 +324,209 @@ vm_state on "tkoc vm on did not restore guest networking"
 [[ -e "$VM_BLOCK" ]] && fail "tkoc vm on left the module block in place"
 ok "tkoc vm on|off switches guest networking and the host's VM modules together"
 
+# ── odysseus opens its own bridges, and nothing else ────────────
+
+# Just enough of docker for tools/odysseus.sh. The stack is "none" until
+# compose creates it, which is also when its network (and so its bridge)
+# appears. Starting it records whether that bridge was already allowed.
+cat > "$TEST_AREA/fakebin/docker" <<'FAKE_DOCKER'
+#!/usr/bin/env bash
+set -e
+state="$(cat "$FAKE_DOCKER_STATE" 2>/dev/null || printf none)"
+printf '%s\n' "$*" >> "$FAKE_DOCKER_LOG"
+net_id=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+case "$1 ${2:-}" in
+  "info "*) printf '29.0.0\n' ;;
+  "ps "*) ;;
+  "compose version") printf 'Docker Compose version v5.0.0\n' ;;
+  "compose config") printf 'name: odysseus\nservices:\n  odysseus:\n' ;;
+  "compose up")
+    if [[ " $* " == *" --no-start "* ]]; then
+      [[ "$state" != none ]] || printf 'created\n' > "$FAKE_DOCKER_STATE"
+    else
+      if grep -qE '^\s+iifname \{[^}]*"br-0123456789ab"' "$TKOC_TEST_ROOT/etc/nftables/tkoc.nft"; then
+        printf 'allowed\n' > "$FAKE_DOCKER_STATE.at-start"
+      else
+        printf 'blocked\n' > "$FAKE_DOCKER_STATE.at-start"
+      fi
+      printf 'running\n' > "$FAKE_DOCKER_STATE"
+    fi ;;
+  "compose stop") [[ "$state" == none ]] || printf 'stopped\n' > "$FAKE_DOCKER_STATE" ;;
+  "compose ps")
+    case "$state" in
+      running) printf 'odysseus running Up 2 seconds\nsearxng running Up 9 seconds (healthy)\n' ;;
+      created|stopped) printf 'odysseus exited Exited (0)\nsearxng exited Exited (0)\n' ;;
+    esac ;;
+  "compose port") [[ "$state" == running ]] && printf '127.0.0.1:7011\n' ;;
+  "network ls") [[ "$state" == none ]] || printf '%s\n' "$net_id" ;;
+  "network inspect")
+    if [[ "${*: -1}" == bridge ]]; then printf 'bridge-id docker0\n'; else printf '%s \n' "$net_id"; fi ;;
+  *) exit 1 ;;
+esac
+FAKE_DOCKER
+chmod +x "$TEST_AREA/fakebin/docker"
+# llamakit reports the llama-servers it runs for containers, one port a line.
+printf '#!/usr/bin/env bash\n[[ "$1" == ports ]] && printf "8081\\n"\n' > "$TEST_AREA/fakebin/llamakit"
+chmod +x "$TEST_AREA/fakebin/llamakit"
+export TKOC_LLAMAKIT="$TEST_AREA/fakebin/llamakit"
+ODY="$TEST_AREA/odysseus"
+mkdir -p "$ODY"
+printf 'services:\n  odysseus:\n    image: example\n' > "$ODY/docker-compose.yml"
+export TKOC_TEST_DOCKER=enabled
+export FAKE_DOCKER_STATE="$TEST_AREA/docker-state" FAKE_DOCKER_LOG="$TEST_AREA/docker.log"
+NFT="$TKOC_TEST_ROOT/etc/nftables/tkoc.nft"
+ODY_RULE='^\s+iifname \{ "docker0", "br-0123456789ab" \} counter name forward_odysseus accept$'
+ODY_HOST_RULE='^\s+iifname \{ "docker0", "br-0123456789ab" \} tcp dport \{ 8081, 11434 \} counter accept$'
+
+# The line number of the first match of an extended regex in the policy.
+nft_line() { grep -nE "$1" "$NFT" | head -1 | cut -d: -f1; }
+
+ody_state() {
+  bash "$TKOC" odysseus status --dir "$ODY" > "$TEST_AREA/ody.out" 2>&1 \
+    || { sed 's/^/    /' "$TEST_AREA/ody.out" >&2; fail "odysseus status failed"; }
+  grep -q "Odysseus network: $1" "$TEST_AREA/ody.out" \
+    || { sed 's/^/    /' "$TEST_AREA/ody.out" >&2; fail "$2"; }
+}
+
+stage_tier strong
+ody_state off "the Odysseus network should start off"
+refute_grep '^\s+(iifname|oifname) \{' "$NFT" "a fresh tier must leave the Odysseus block inert"
+
+bash "$TKOC" odysseus on --dir "$ODY" > "$TEST_AREA/ody-on.out" 2>&1 \
+  || { sed 's/^/    /' "$TEST_AREA/ody-on.out" >&2; fail "odysseus on failed"; }
+ody_state on "odysseus on did not open the Odysseus network"
+assert_grep "$ODY_RULE" "$NFT" "odysseus on did not allow docker0 and the compose bridge out"
+assert_grep '^\s+oifname \{ "docker0", "br-0123456789ab" \} ct state established,related accept$' "$NFT" \
+  "odysseus on did not let replies back to the containers"
+assert_grep '^\s+iifname "docker\*" counter drop' "$NFT" "odysseus on must leave the guard for other Docker bridges"
+assert_grep '^\s+iifname "virbr\*" counter drop' "$NFT" "odysseus on must leave VM bridges blocked"
+refute_grep '^\s+oifname \{[^}]*\} (counter name forward_odysseus )?accept$' "$NFT" \
+  "odysseus on must not accept new connections into the containers"
+ody_open="$(grep -nE "$ODY_RULE" "$NFT" | cut -d: -f1)"
+ody_guard="$(grep -nE '^\s+iifname "docker\*" counter drop' "$NFT" | cut -d: -f1)"
+(( ody_open < ody_guard )) || fail "the Odysseus accept must come before the guard that drops Docker bridges"
+[[ "$(cat "$FAKE_DOCKER_STATE")" == running ]] || fail "odysseus on did not start the stack"
+[[ "$(cat "$FAKE_DOCKER_STATE.at-start")" == allowed ]] \
+  || fail "odysseus on started the stack before its new bridge was allowed"
+assert_grep "$ODY_HOST_RULE" "$NFT" "odysseus on did not let the bridges call Ollama and llamakit's port on this host"
+ody_host="$(nft_line "$ODY_HOST_RULE")"
+(( $(nft_line '^\s+chain input') < ody_host && ody_host < $(nft_line 'log prefix "tkoc input drop: "') )) \
+  || fail "the model-port accept must sit in the input chain, above its final drop"
+(( ody_host < $(nft_line '^\s+chain forward') )) || fail "the model-port accept must not be in the forward chain"
+assert_grep 'model servers on this host: reachable on TCP 8081, 11434' "$TEST_AREA/ody.out" \
+  "odysseus status did not show the model ports"
+assert_grep 'Odysseus is ON' "$TEST_AREA/ody-on.out" "odysseus on did not report its result"
+assert_grep 'http://127.0.0.1:7011' "$TEST_AREA/ody-on.out" "odysseus on did not say where to open it"
+vm_state off "odysseus on must not turn on guest passthrough for every VM"
+
+bash "$TKOC" odysseus off --dir "$ODY" > "$TEST_AREA/ody-off.out" 2>&1 \
+  || { sed 's/^/    /' "$TEST_AREA/ody-off.out" >&2; fail "odysseus off failed"; }
+ody_state off "odysseus off did not close the Odysseus network"
+refute_grep '^\s+(iifname|oifname) \{' "$NFT" "odysseus off left an Odysseus rule live"
+[[ "$(cat "$FAKE_DOCKER_STATE")" == stopped ]] || fail "odysseus off did not stop the stack"
+assert_grep 'Odysseus is OFF' "$TEST_AREA/ody-off.out" "odysseus off did not report its result"
+assert_grep '^# TKOC_ODYSSEUS_OFF: +iifname \{ "docker0", "br-0123456789ab" \} tcp dport \{ 8081, 11434 \} counter accept$' \
+  "$NFT" "odysseus off did not leave the model-port rule inert"
+assert_grep 'model servers on this host: not reachable' "$TEST_AREA/ody.out" "odysseus status still showed the model ports open"
+
+bash "$TKOC" odysseus net on --dir "$ODY" --models 9000,11434 >/dev/null
+assert_grep '^\s+iifname \{[^}]*\} tcp dport \{ 9000, 11434 \} counter accept$' "$NFT" "--models did not choose the ports"
+bash "$TKOC" odysseus net off --dir "$ODY" >/dev/null
+if bash "$TKOC" odysseus net on --dir "$ODY" --models 80,nope >/dev/null 2>&1; then
+  fail "--models accepted something that is not a port"
+fi
+if bash "$TKOC" odysseus off --dir "$ODY" --models 9000 >/dev/null 2>&1; then
+  fail "--models was accepted with off"
+fi
+refute_grep '^\s+iifname \{[^}]*\} tcp dport' "$NFT" "a rejected --models left a model-port rule live"
+
+bash "$TKOC" odysseus net on --dir "$ODY" >/dev/null
+ody_state on "odysseus net on did not open the Odysseus network"
+[[ "$(cat "$FAKE_DOCKER_STATE")" == stopped ]] || fail "odysseus net on must not start the stack"
+TKOC_ODYSSEUS_DIR="$ODY" bash "$TKOC" odysseus status > "$TEST_AREA/ody-env.out" 2>&1
+assert_grep "checkout: $ODY" "$TEST_AREA/ody-env.out" "TKOC_ODYSSEUS_DIR did not choose the checkout"
+stage_tier strong
+ody_state off "re-applying a firewall tier should close the Odysseus network"
+ok "tkoc odysseus on|off opens and closes only the Odysseus bridges and their model ports, and starts and stops the stack"
+
+# A policy installed before the model-port block existed gets it, in the input
+# chain above the drop, the first time the network half changes.
+sed -i '/^        # TKOC_ODYSSEUS_HOST_BEGIN$/,/^        # TKOC_ODYSSEUS_HOST_END$/d' "$NFT"
+refute_grep '^\s+# TKOC_ODYSSEUS_HOST_(BEGIN|END)$' "$NFT" "could not stage a policy without the model-port block"
+assert_grep 'table inet tkoc_host' "$NFT" "staging a policy without the model-port block damaged the rest of it"
+ody_state off "status must still read a policy without the model-port block"
+bash "$TKOC" odysseus net on --dir "$ODY" > "$TEST_AREA/ody-migrate.out" 2>&1 \
+  || { sed 's/^/    /' "$TEST_AREA/ody-migrate.out" >&2; fail "odysseus net on failed on a policy without the model-port block"; }
+[[ "$(grep -c '^        # TKOC_ODYSSEUS_HOST_BEGIN$' "$NFT")" == 1 ]] || fail "the model-port block was not added exactly once"
+assert_grep "$ODY_HOST_RULE" "$NFT" "the added model-port block did not go live"
+ody_host="$(nft_line "$ODY_HOST_RULE")"
+(( $(nft_line '^\s+chain input') < ody_host && ody_host < $(nft_line 'log prefix "tkoc input drop: "') )) \
+  || fail "the added model-port block landed outside the input chain's accept area"
+bash "$TKOC" odysseus net off --dir "$ODY" >/dev/null
+refute_grep '^\s+(iifname|oifname) \{' "$NFT" "odysseus off left a rule live after the policy was upgraded"
+unset TKOC_TEST_DOCKER FAKE_DOCKER_STATE FAKE_DOCKER_LOG TKOC_LLAMAKIT
+ok "tkoc odysseus adds the model-port block to a policy that predates it"
+
+# ── tkoc llama makes a server folder from a local model ────────
+
+# A real (tiny) GGUF: just the header and the metadata llamakit reads.
+LLAMA_MODELS="$TEST_AREA/models"
+TINY="$LLAMA_MODELS/lmstudio/someone/Tiny-Model-GGUF/Tiny-Model-1B-Q4_K_M.gguf"
+mkdir -p "$(dirname "$TINY")"
+python3 - "$TINY" <<'MAKE_GGUF'
+import struct, sys
+def text(s):
+    b = s.encode(); return struct.pack("<Q", len(b)) + b
+meta = [("general.architecture", 8, "llama"), ("general.size_label", 8, "1B"),
+        ("llama.context_length", 4, 8192), ("general.file_type", 4, 15),
+        ("tokenizer.chat_template", 8, "{% for m in messages %}{{ m.content }}{% endfor %}")]
+out = b"GGUF" + struct.pack("<IQQ", 3, 0, len(meta))
+for key, kind, value in meta:
+    out += text(key) + struct.pack("<I", kind) + (text(value) if kind == 8 else struct.pack("<I", value))
+open(sys.argv[1], "wb").write(out)
+MAKE_GGUF
+# A llama-server that "sees" a GPU and knows the flags serve.py asks about.
+cat > "$TEST_AREA/fakebin/llama-server-fake" <<'FAKE_SERVER'
+#!/usr/bin/env bash
+case "$1" in
+  --list-devices) printf 'Available devices:\n  FAKE0: Test GPU (1000 MiB, 1000 MiB free)\n' ;;
+  --help) printf -- '--chat-template-file --chat-template-kwargs --sleep-idle-seconds --webui-config\n' ;;
+esac
+FAKE_SERVER
+chmod +x "$TEST_AREA/fakebin/llama-server-fake"
+export LLAMAKIT_MODELS="$LLAMA_MODELS" LLAMA_SERVER="$TEST_AREA/fakebin/llama-server-fake"
+SERVER="$LLAMA_MODELS/servers/testbot"
+
+bash "$TKOC" llama --help > "$TEST_AREA/llama-help.out" 2>&1 || fail "tkoc llama --help failed"
+assert_grep 'usage: tkoc llama' "$TEST_AREA/llama-help.out" "tkoc llama --help did not name itself"
+bash "$TKOC" llama new tiny --name Testbot --persona "You are Testbot." > "$TEST_AREA/llama-new.out" 2>&1 \
+  || { sed 's/^/    /' "$TEST_AREA/llama-new.out" >&2; fail "tkoc llama new failed"; }
+for f in config.json persona.md chat-template.jinja serve.py llama-testbot.service README.md; do
+  assert_file "$SERVER/$f"
+done
+[[ -x "$SERVER/serve.py" ]] || fail "the server's serve.py is not executable"
+assert_grep '^You are Testbot\.$' "$SERVER/persona.md" "--persona did not become persona.md"
+assert_grep 'llamakit_persona' "$SERVER/chat-template.jinja" "the chat template does not apply persona.md"
+assert_grep '"ctx_size": 8192,' "$SERVER/config.json" "the context was not read from the model (8192)"
+assert_grep '"quantization": "Q4_K_M"' "$SERVER/config.json" "the quantization was not read from the file name"
+assert_grep '"host": "127.0.0.1"' "$SERVER/config.json" "a new server must listen on this computer only"
+assert_grep 'tkoc llama serve testbot' "$SERVER/README.md" "the server's README does not use tkoc llama"
+assert_grep 'FAKE0: Test GPU' "$TEST_AREA/llama-new.out" "tkoc llama new did not say which llama-server it found"
+[[ -z "$(bash "$TKOC" llama ports)" ]] || fail "a local-only server must not be listed by tkoc llama ports"
+bash "$TKOC" llama list > "$TEST_AREA/llama-list.out" 2>&1 || fail "tkoc llama list failed"
+assert_grep 'Tiny-Model-1B-Q4_K_M\.gguf' "$TEST_AREA/llama-list.out" "tkoc llama list did not find the model file"
+assert_grep '^  testbot ' "$TEST_AREA/llama-list.out" "tkoc llama list did not show the server"
+
+printf 'Changed by hand.\n' > "$SERVER/persona.md"
+if bash "$TKOC" llama new tiny --name Testbot >/dev/null 2>&1; then
+  fail "tkoc llama new overwrote an existing server without --force"
+fi
+bash "$TKOC" llama new tiny -o "$SERVER" --force >/dev/null 2>&1 || fail "tkoc llama new --force failed"
+assert_grep '^Changed by hand\.$' "$SERVER/persona.md" "--force replaced an edited persona.md"
+assert_grep '"name": "Testbot"' "$SERVER/config.json" "--force lost the server's name"
+unset LLAMAKIT_MODELS LLAMA_SERVER
+ok "tkoc llama makes a server folder from a local model, and rebuilds it without losing edits"
+
 # ── dotfiles into the throwaway HOME ────────────────────────────
 
 bash "$PROJECT_ROOT/tools/dotfiles.sh" --dry-run > "$TEST_AREA/dotfiles-dry.out"

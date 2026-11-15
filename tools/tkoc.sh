@@ -494,6 +494,21 @@ HELP
     *) _die "Usage: tkoc vm [on|off|status] | tkoc vm net|host [on|off|status]" ;;
   esac
 }
+
+# `tkoc llama` makes and runs llama-servers from your local models (llamakit,
+# in tools/llamakit). It never touches the firewall.
+cmd_llama() { _tool llama "$@"; }
+
+# `tkoc odysseus on|off` opens the firewall for the Odysseus Docker stack alone,
+# out and to the model servers on this host, and starts or stops it. `tkoc vm
+# net` is the wider switch for every guest.
+cmd_odysseus() {
+  case "${1:-status}" in
+    on|enable|off|disable) _header "odysseus $1" ;;
+  esac
+  _tool odysseus "$@"
+}
+
 cmd_fs() {
   case "${1:-help}" in
     lock|downlock) shift; _tool downlock "$@" ;;
@@ -538,6 +553,11 @@ Usage:
   tkoc install wireguard      Install WireGuard and generate a keypair
   tkoc vm on|off|status       Everything VM: guest network, services, kernel modules
   tkoc vm net|host on|off     One half of that (see: tkoc vm help)
+  tkoc odysseus on|off|status Odysseus (Docker): its own network and model ports, then the stack
+  tkoc odysseus net on|off    Its firewall half only (see: tkoc odysseus help)
+  tkoc llama new <model> [--name N] [--serve --open]   A llama-server for a local model
+  tkoc llama serve|stop|list  Run, stop and list them (see: tkoc llama --help)
+  tkoc llama update           Install or update llama.cpp's CUDA build in ~/.local
   tkoc uav [PORT|show|detect] Port and reachability analysis
   tkoc fs lock [path]         Tighten file permissions you own
   sudo "$(command -v tkoc)" fs lockdown   Same, for root-owned files
@@ -607,6 +627,8 @@ case "$cmd" in
   # whichever came first silently swallowed the other.
   wg)             cmd_wg "$@" ;;
   vm)             cmd_vm "$@" ;;
+  odysseus)       cmd_odysseus "$@" ;;
+  llama|llamakit) cmd_llama "$@" ;;
   uav)            cmd_uav "$@" ;;
   fs)             cmd_fs "$@" ;;
   downlock)       _tool downlock "$@" ;;
