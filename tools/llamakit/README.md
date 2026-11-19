@@ -1,6 +1,6 @@
 # tkoc llama (llamakit)
 
-Turns any local model into a llama-server you open in your browser, with its own settings and persona.
+Turns any local model into a llama-server you open in your browser, with its own settings and persona, and lets it search the web with DuckDuckGo.
 
 ```bash
 tkoc llama list                                   # models on this machine, and your servers with their addresses
@@ -13,13 +13,14 @@ tkoc llama serve nova --at-login                  # ...and start it every time y
 tkoc llama serve nova --docker                    # also let Docker containers here (Odysseus) use it
 tkoc llama serve nova --lan                       # also serve it to your local network, with an API key
 tkoc llama serve nova --local                     # back to this computer only
+tkoc llama serve nova --web                       # let its chat search the web (DuckDuckGo); --no-web stops it
 tkoc llama stop nova                              # stop it (and stop starting it at login)
 tkoc llama update                                 # install or update llama.cpp's CUDA build
 ```
 
 Server names can be shortened to any unique part (`tkoc llama serve huihui`). `tkoc llama` with nothing after it is `tkoc llama list`.
 
-This folder is the tool: `llamakit.py`, the `serve.py` every server gets a copy of, and `update-llama-cpp.py`. `tkoc llama` runs `llamakit.py` through `tools/llama.sh`, which refuses to run as root, because your servers are your own systemd user services. The standalone `llamakit` command, a link in `~/.local/bin`, is the same tool under its own name.
+This folder is the tool: `llamakit.py`, the `serve.py` and `websearch.py` every server gets a copy of, and `update-llama-cpp.py`. `tkoc llama` runs `llamakit.py` through `tools/llama.sh`, which refuses to run as root, because your servers are your own systemd user services. The standalone `llamakit` command, a link in `~/.local/bin`, is the same tool under its own name.
 
 `tkoc llama` never touches the firewall. That stays the job of `tkoc odysseus on|off` (see below).
 
@@ -33,10 +34,38 @@ Its page, llama.cpp's own chat interface, is at `http://127.0.0.1:<port>`. The f
 |---|---|
 | `config.json` | Every setting, filled in from the model: model file, vision projector, port, context size, GPU layers, sampling, idle sleep. |
 | `persona.md` | The system prompt. |
-| `chat-template.jinja` | The model's own chat template, plus a few lines that apply `persona.md`. |
+| `chat-template.jinja` | The model's own chat template, plus a few lines that apply `persona.md` and today's date. |
 | `serve.py` | Starts llama-server with all of the above. systemd runs it, and `./serve.py --dry-run` shows the exact command. |
+| `websearch.py` | The web search tools (see [Web search](#web-search)). |
 | `llama-<name>.service` | The systemd unit `tkoc llama serve` uses. |
 | `README.md` | The model's facts, and every setting explained. |
+
+## Web search
+
+New servers can search the web. In the server's own chat page, the model gets two tools:
+
+- **`web_search`** searches DuckDuckGo and returns titles, addresses and snippets. It can limit results to the past day, week, month or year.
+- **`web_fetch`** reads a page as plain text, without the menus, footers and scripts. Long pages come in pieces the model can page through.
+
+The model decides when to use them: ask about something recent and it searches, reads a page or two, and answers with the addresses it used. The page asks before each tool call. Choose "always allow" for the two web tools to stop it asking.
+
+```bash
+tkoc llama serve nova --web       # turn it on for a server (servers made before web search start with it off)
+tkoc llama serve nova --no-web    # turn it off
+./websearch.py --search "fedora 45 release" --time week    # try the search by hand, in a server folder
+./websearch.py --fetch https://example.com
+```
+
+How it works:
+
+- `websearch.py` is a small MCP server written with only the Python standard library. With `"web_search": true` in `config.json`, `serve.py` passes it to llama-server with `--mcp-servers-json`. llama-server starts it when the model calls a tool, and offers the tools to its web page.
+- Only that page gets the tools. Apps that call the API, Odysseus included, send their own tools and never see these. Odysseus searches through its own SearXNG.
+- `web_fetch` only reaches public addresses. It refuses this computer, your local network, link-local addresses such as cloud metadata, and anything a name or redirect resolves to among those. It connects to the address it checked, so DNS can't change the answer in between.
+- Searches go to DuckDuckGo from this computer's address. If DuckDuckGo starts limiting them, the tool says so; wait a minute.
+- While web search is on, llama-server only accepts browser requests from its own page (CORS). To let another site's page call the API, add `["--cors-origins", "https://that.site"]` to `extra_args`.
+- llama-server won't offer tools beyond 127.0.0.1 without an API key unless it's told the network is trusted. So a `--docker` server, or `--lan --no-key`, also gets `--allow-unauthenticated-tools`. Whoever can reach the server can then run the two web tools too, and nothing else. With `--docker`, that is containers on this computer, because the tkoc firewall keeps the LAN out.
+
+`tkoc llama serve <name>` keeps `serve.py`, `websearch.py` and the persona lines in `chat-template.jinja` current with this folder, so put your own changes in `config.json` and `persona.md`.
 
 ## In Odysseus (or any Docker container)
 
@@ -68,7 +97,7 @@ The connection is plain HTTP, so treat the key as protection against casual use 
 
 ## Persona
 
-The server itself adds `persona.md` as the system prompt to any chat that doesn't bring its own. That covers new chats on the web page and requests from other apps. A system prompt set in the page's settings, or sent by another app, replaces it for that chat.
+The server itself adds `persona.md` as the system prompt to any chat that doesn't bring its own, followed by today's date (`Today is Tuesday, November 17, 2026.`) so the model knows what "recent" means when it searches. That covers new chats on the web page and requests from other apps. A system prompt set in the page's settings, or sent by another app, replaces it for that chat.
 
 After editing `persona.md`, run `tkoc llama serve <name>` to restart with it.
 
@@ -124,6 +153,7 @@ On the RTX 3090 the 27B Qwen model generates about 41 tokens per second. It read
 --at-login           start it now and at every login
 --docker             let Docker containers on this computer (Odysseus) use it too
 --lan [--no-key]     serve it to your local network too (with an API key unless --no-key)
+--no-web             leave out web search
 ```
 
 To remove a server: `tkoc llama stop <name>`, then delete its folder.

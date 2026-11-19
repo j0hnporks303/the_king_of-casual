@@ -490,7 +490,8 @@ cat > "$TEST_AREA/fakebin/llama-server-fake" <<'FAKE_SERVER'
 #!/usr/bin/env bash
 case "$1" in
   --list-devices) printf 'Available devices:\n  FAKE0: Test GPU (1000 MiB, 1000 MiB free)\n' ;;
-  --help) printf -- '--chat-template-file --chat-template-kwargs --sleep-idle-seconds --webui-config\n' ;;
+  --help) printf -- '--chat-template-file --chat-template-kwargs --sleep-idle-seconds --webui-config\n'
+          printf -- '--mcp-servers-json --allow-unauthenticated-tools\n' ;;
 esac
 FAKE_SERVER
 chmod +x "$TEST_AREA/fakebin/llama-server-fake"
@@ -501,15 +502,21 @@ bash "$TKOC" llama --help > "$TEST_AREA/llama-help.out" 2>&1 || fail "tkoc llama
 assert_grep 'usage: tkoc llama' "$TEST_AREA/llama-help.out" "tkoc llama --help did not name itself"
 bash "$TKOC" llama new tiny --name Testbot --persona "You are Testbot." > "$TEST_AREA/llama-new.out" 2>&1 \
   || { sed 's/^/    /' "$TEST_AREA/llama-new.out" >&2; fail "tkoc llama new failed"; }
-for f in config.json persona.md chat-template.jinja serve.py llama-testbot.service README.md; do
+for f in config.json persona.md chat-template.jinja serve.py websearch.py llama-testbot.service README.md; do
   assert_file "$SERVER/$f"
 done
 [[ -x "$SERVER/serve.py" ]] || fail "the server's serve.py is not executable"
+[[ -x "$SERVER/websearch.py" ]] || fail "the server's websearch.py is not executable"
 assert_grep '^You are Testbot\.$' "$SERVER/persona.md" "--persona did not become persona.md"
 assert_grep 'llamakit_persona' "$SERVER/chat-template.jinja" "the chat template does not apply persona.md"
 assert_grep '"ctx_size": 8192,' "$SERVER/config.json" "the context was not read from the model (8192)"
 assert_grep '"quantization": "Q4_K_M"' "$SERVER/config.json" "the quantization was not read from the file name"
 assert_grep '"host": "127.0.0.1"' "$SERVER/config.json" "a new server must listen on this computer only"
+assert_grep '"web_search": true' "$SERVER/config.json" "a new server should have web search on"
+"$SERVER/serve.py" --dry-run > "$TEST_AREA/llama-dry.out" 2>/dev/null || fail "serve.py --dry-run failed"
+assert_grep 'mcp-servers-json .*websearch\.py' "$TEST_AREA/llama-dry.out" "serve.py did not hand llama-server websearch.py"
+refute_grep 'allow-unauthenticated-tools' "$TEST_AREA/llama-dry.out" \
+  "a server on 127.0.0.1 must not need --allow-unauthenticated-tools"
 assert_grep 'tkoc llama serve testbot' "$SERVER/README.md" "the server's README does not use tkoc llama"
 assert_grep 'FAKE0: Test GPU' "$TEST_AREA/llama-new.out" "tkoc llama new did not say which llama-server it found"
 [[ -z "$(bash "$TKOC" llama ports)" ]] || fail "a local-only server must not be listed by tkoc llama ports"
@@ -524,8 +531,13 @@ fi
 bash "$TKOC" llama new tiny -o "$SERVER" --force >/dev/null 2>&1 || fail "tkoc llama new --force failed"
 assert_grep '^Changed by hand\.$' "$SERVER/persona.md" "--force replaced an edited persona.md"
 assert_grep '"name": "Testbot"' "$SERVER/config.json" "--force lost the server's name"
+assert_grep '"web_search": true' "$SERVER/config.json" "--force lost the web search setting"
+bash "$TKOC" llama new tiny -o "$SERVER" --force --no-web >/dev/null 2>&1 || fail "tkoc llama new --no-web failed"
+assert_grep '"web_search": false' "$SERVER/config.json" "--no-web did not turn web search off"
+"$SERVER/serve.py" --dry-run > "$TEST_AREA/llama-dry.out" 2>/dev/null || fail "serve.py --dry-run failed"
+refute_grep 'mcp-servers' "$TEST_AREA/llama-dry.out" "serve.py ran websearch.py with web search off"
 unset LLAMAKIT_MODELS LLAMA_SERVER
-ok "tkoc llama makes a server folder from a local model, and rebuilds it without losing edits"
+ok "tkoc llama makes a server folder from a local model, with web search, and rebuilds it without losing edits"
 
 # ── dotfiles into the throwaway HOME ────────────────────────────
 

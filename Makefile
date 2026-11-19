@@ -15,7 +15,7 @@
 
 SHELL := /bin/bash
 
-BIN_DIR ?= $(HOME)/.local/bin
+BIN_DIR ?= /usr/local/bin
 REPO_DIR := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
 TARGET   := $(REPO_DIR)/tools/tkoc.sh
 LINK     := $(BIN_DIR)/tkoc
@@ -215,6 +215,7 @@ test:
 	@bash "$(REPO_DIR)/tests/regression.sh"
 	@bash "$(REPO_DIR)/tests/test-tkoc.sh"
 	@python3 "$(REPO_DIR)/tests/test-runtime.py"
+	@python3 "$(REPO_DIR)/tests/test-llamakit.py"
 
 help:
 	@echo "make                     link tkoc into $(BIN_DIR)"

@@ -116,6 +116,23 @@ devices. It does not assume a targeted, well-resourced physical attacker.
   a `--docker` server is open to the LAN. `--lan` adds an API key, sent over
   plain HTTP, and still needs an inbound rule this policy does not provide.
   `tkoc llama` never changes the firewall, and refuses to run as root.
+- **Web search in `tkoc llama`.** With `web_search` on, the default for new
+  servers, llama-server runs `websearch.py` and offers its chat page two tools:
+  a DuckDuckGo search and a page reader. Queries go to DuckDuckGo from this
+  machine's address. The page reader resolves every host, and every redirect,
+  before connecting, refuses anything that is not a public address, and
+  connects to the address it checked, so it cannot reach this computer, the
+  LAN or link-local metadata services, even through DNS rebinding. What it
+  reads is untrusted text in the model's context. A page can try to steer the
+  model, for example into fetching an address that carries something from the
+  chat. The only tools are these two read-only ones, and the page asks before
+  each call unless "always allow" was chosen. llama-server refuses tools
+  beyond 127.0.0.1 without an API key, so `--docker` and `--lan --no-key`
+  servers pass `--allow-unauthenticated-tools`. Anyone who can reach such a
+  server can then make this machine run searches and fetch public pages. For
+  `--docker`, the firewall's default-deny input limits that to containers on
+  this computer. `--lan` with a key requires the key for tools too. Turning
+  tools on also limits llama-server's CORS to its own page.
 - **Container-published ports.** A container runtime inserts its own DNAT rules,
   which bypass expectations set by the host firewall. `tkoc uav show containers`
   reports what is published and flags anything bound to all interfaces, but does

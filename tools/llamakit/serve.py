@@ -6,6 +6,9 @@
 
 Normally `tkoc llama serve <name>` (or `llamakit serve <name>`) runs this in the background through systemd.
 
+With "web_search": true in config.json, llama-server also runs websearch.py from this folder, which
+gives the model web_search (DuckDuckGo) and web_fetch (read a public web page) in the web page's chat.
+
 With "llama_server": "auto" (the default) it checks every llama-server on this machine,
 including the one Ollama ships, and runs the first one that can use a GPU.
 LLAMA_SERVER=/path/to/llama-server overrides that for one run.
@@ -24,6 +27,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 TEMPLATE = HERE / "chat-template.jinja"   # the model's chat template plus the lines that apply persona.md
+WEBSEARCH = HERE / "websearch.py"         # the MCP server behind web_search and web_fetch
+LOOPBACK = ("127.0.0.1", "localhost", "::1")
 SAMPLING_FLAGS = {
     "temperature": "--temp",
     "top_p": "--top-p",
@@ -159,7 +164,28 @@ def build_args(cfg: dict, help_text: str) -> list[str]:
         args += ["--sleep-idle-seconds", str(int(float(minutes) * 60))]
     if cfg.get("api_key"):
         args += ["--api-key", cfg["api_key"]]
+    if cfg.get("web_search"):
+        args += web_search_args(cfg, supported)
     return args + [str(a) for a in cfg.get("extra_args") or []]
+
+
+def web_search_args(cfg: dict, supported) -> list[str]:
+    """llama-server runs websearch.py as an MCP server, and its web page offers the model the tools."""
+    if not WEBSEARCH.exists():
+        warn("web search is on in config.json but websearch.py is missing; `tkoc llama serve` puts it back")
+        return []
+    if not supported("--mcp-servers-json"):
+        return []
+    servers = {"mcpServers": {"web": {"command": sys.executable, "args": ["-I", str(WEBSEARCH)],
+                                      "timeout_ms": 60000}}}
+    args = ["--mcp-servers-json", json.dumps(servers)]
+    # llama-server won't offer tools beyond 127.0.0.1 without an API key unless told this network is
+    # trusted. `--docker` relies on the firewall for that; `--lan --no-key` chose open access. These
+    # tools only reach public websites, never this computer or the local network.
+    if (cfg.get("host") or "127.0.0.1") not in LOOPBACK and not cfg.get("api_key") \
+            and supported("--allow-unauthenticated-tools"):
+        args.append("--allow-unauthenticated-tools")
+    return args
 
 
 def main():
@@ -181,6 +207,9 @@ def main():
     print(f"device:       {device}", file=sys.stderr)
     print(f"address:      http://{shown_host}:{cfg['port']}  (OpenAI API at /v1, model name \"{cfg['alias']}\")",
           file=sys.stderr)
+    if cfg.get("web_search"):
+        print("web search:   on (web_search: DuckDuckGo, web_fetch: read a page), in the web page's chat",
+              file=sys.stderr)
     if dry_run:
         env_prefix = [f"{k}={v}" for k, v in {**extra, **(cfg.get('env') or {})}.items()]
         print(shlex.join(env_prefix + [binary] + args))

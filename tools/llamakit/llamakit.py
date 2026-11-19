@@ -3,10 +3,11 @@
 
   %(prog)s list                         models on this machine, and the servers made from them
   %(prog)s new MODEL --serve --open     make a server for MODEL, start it, open it in the browser
-  %(prog)s serve NAME [--open] [--at-login] [--docker | --lan | --local]
+  %(prog)s serve NAME [--open] [--at-login] [--docker | --lan | --local] [--web | --no-web]
                                         start a server in the background (or restart it);
                                         --docker also lets containers (Odysseus) use it,
-                                        --lan also serves it to your local network
+                                        --lan also serves it to your local network,
+                                        --web lets its chat search the web (DuckDuckGo)
   %(prog)s stop NAME                    stop it
   %(prog)s ports                        ports reachable beyond this computer (tkoc odysseus reads this)
   %(prog)s update [--nightly | --list | --use bNNNN]
@@ -23,6 +24,7 @@ unless LLAMAKIT_MODELS says otherwise. Each server folder holds:
   persona.md              the system prompt the server uses when a chat doesn't bring its own
   chat-template.jinja     the model's chat template, plus the few lines that apply persona.md
   serve.py                starts llama-server (finds one that can use your GPU)
+  websearch.py            web_search (DuckDuckGo) and web_fetch, for the web page's chat
   llama-<name>.service    the systemd user unit `serve` runs it with
   README.md               what's what, and how to point other apps at it
 """
@@ -353,13 +355,46 @@ def default_persona(name: str | None) -> str:
             "- Put code in fenced blocks and name the language.\n")
 
 
-PERSONA_WRAPPER = """{#- llamakit: when a chat brings no system prompt of its own, use persona.md (serve.py passes it in) -#}
+PERSONA_WRAPPER = r"""{#- llamakit: when a chat brings no system prompt of its own, use persona.md (serve.py passes it in) and add today's date -#}
+{%- if llamakit_persona is defined and llamakit_persona -%}
+{%- if not messages or messages[0].role != 'system' -%}
+{%- set llamakit_system = llamakit_persona -%}
+{%- if strftime_now is defined -%}
+{%- set llamakit_system = llamakit_system ~ '\n\nToday is ' ~ strftime_now('%A, %B %-d, %Y') ~ '.' -%}
+{%- endif -%}
+{%- set messages = [{'role': 'system', 'content': llamakit_system}] + messages -%}
+{%- endif -%}
+{%- endif -%}
+"""
+# Wrappers earlier versions of llamakit wrote, which `serve` swaps for the one above.
+OLD_PERSONA_WRAPPERS = ["""{#- llamakit: when a chat brings no system prompt of its own, use persona.md (serve.py passes it in) -#}
 {%- if llamakit_persona is defined and llamakit_persona -%}
 {%- if not messages or messages[0].role != 'system' -%}
 {%- set messages = [{'role': 'system', 'content': llamakit_persona}] + messages -%}
 {%- endif -%}
 {%- endif -%}
-"""
+"""]
+KIT_FILES = ("serve.py", "websearch.py")  # every server folder gets a copy; `serve` keeps them current
+
+
+def refresh_kit_files(folder: Path) -> list[str]:
+    """Bring a server folder's copies of llamakit's own files up to date. Returns what changed."""
+    changed = []
+    for name in KIT_FILES:
+        source, copy = KIT / name, folder / name
+        if not copy.exists() or copy.read_bytes() != source.read_bytes():
+            shutil.copyfile(source, copy)
+            copy.chmod(0o755)
+            changed.append(name)
+    template = folder / "chat-template.jinja"
+    if template.exists():
+        text = template.read_text()
+        for old in OLD_PERSONA_WRAPPERS:
+            if text.startswith(old):
+                template.write_text(PERSONA_WRAPPER + text[len(old):])
+                changed.append(template.name)
+                break
+    return changed
 
 
 def readme(cfg: dict, folder: Path, unit: str, has_template: bool) -> str:
@@ -386,9 +421,9 @@ def readme(cfg: dict, folder: Path, unit: str, has_template: bool) -> str:
     table = "\n".join(f"| {k} | {v} |" for k, v in facts)
     description = f"{info['description']}\n\n" if info.get("description") else ""
     if has_template:
-        persona_text = ("`persona.md` is the system prompt. The server adds it to every chat that doesn't bring its own: "
-                        "new chats on the web page, and requests from other apps. A system prompt you set in the page's "
-                        "settings, or one another app sends, replaces it for that chat.")
+        persona_text = ("`persona.md` is the system prompt. The server adds it, with today's date, to every chat that "
+                        "doesn't bring its own: new chats on the web page, and requests from other apps. A system prompt "
+                        "you set in the page's settings, or one another app sends, replaces it for that chat.")
     else:
         persona_text = ("`persona.md` is the web page's default system prompt. The model's chat template wasn't available "
                         "when this folder was made (the model downloads on first start), so the server can't add it by "
@@ -407,6 +442,18 @@ def readme(cfg: dict, folder: Path, unit: str, has_template: bool) -> str:
     sleep = cfg.get("sleep_after_idle_minutes")
     sleep_text = (f"After {sleep} idle minutes it unloads the model to free the GPU; the next message loads it "
                   "again in a few seconds." if sleep else "It keeps the model loaded the whole time it runs.")
+    if cfg.get("web_search"):
+        web_text = f"""On. In the web page's chat the model can use two tools, which `websearch.py` provides:
+
+  - `web_search` searches DuckDuckGo and returns titles, addresses and snippets.
+  - `web_fetch` reads a web page as plain text. It only reaches public websites, never this computer or
+    your local network.
+
+The page asks before each tool call; choose "always allow" to stop it asking. Other apps that call the
+API (Odysseus, for one) bring their own tools and don't get these. Turn it off with
+`{PROG} serve {name} --no-web`."""
+    else:
+        web_text = f"Off. Turn it on with `{PROG} serve {name} --web`."
     return f"""# {cfg['name']}
 
 {description}| | |
@@ -421,6 +468,7 @@ def readme(cfg: dict, folder: Path, unit: str, has_template: bool) -> str:
 {PROG} serve {name} --docker     # also let Docker containers on this computer (Odysseus) use it
 {PROG} serve {name} --lan        # also serve it to your local network, protected by an API key
 {PROG} serve {name} --local      # back to this computer only
+{PROG} serve {name} --web        # let it search the web (--no-web to stop)
 {PROG} stop {name}               # stop it (and stop starting it at login)
 {PROG} list                      # every server, its addresses, and whether it's running
 ```
@@ -434,6 +482,10 @@ Other apps can use it too: base URL `{url}/v1`, model `{alias}`, {"the API key f
 
 {persona_text}
 
+## Web search
+
+{web_text}
+
 ## Settings
 
 `config.json`, applied when the server (re)starts:
@@ -445,8 +497,14 @@ Other apps can use it too: base URL `{url}/v1`, model `{alias}`, {"the API key f
 {thinking_tip}  - `access`, `host` and `api_key`: set by `{PROG} serve {name}` with `--local` (this computer only),
     `--docker` (containers on this computer too, no key; your firewall keeps the LAN out) or `--lan`
     (every network interface, with a key; add `--no-key` for open access).
+  - `web_search`: `true` gives the web page's chat the web tools above; set by `--web` and `--no-web`.
+    While it's on, llama-server only accepts browser requests from its own page (CORS); to let another
+    site's page call the API, add `["--cors-origins", "https://that.site"]` to `extra_args`.
   - `llama_server`: `"auto"` or the path to a specific llama-server. `env` adds environment variables.
   - `extra_args`: any other llama-server flags, e.g. `["--parallel", "2"]`.
+
+`serve.py` and `websearch.py` are llamakit's own; `{PROG} serve {name}` refreshes them, so keep your changes in
+`config.json` and `persona.md`.
 
 To rebuild this folder from the model (refreshes the model files, chat template and `serve.py`; keeps `persona.md`,
 the name, the port and every setting above):
@@ -536,6 +594,7 @@ def cmd_new(args) -> int:
         "sleep_after_idle_minutes": DEFAULT_SLEEP_MINUTES,
         "chat_template_kwargs": {},
         "api_key": None,
+        "web_search": True,
         "llama_server": "auto",
         "env": {},
         "extra_args": [],
@@ -543,9 +602,11 @@ def cmd_new(args) -> int:
     }
     # A rebuild refreshes what comes from the model and keeps what you tuned.
     for key in ("ctx_size", "gpu_layers", "sampling", "sleep_after_idle_minutes", "chat_template_kwargs",
-                "llama_server", "env", "extra_args"):
+                "web_search", "llama_server", "env", "extra_args"):
         if key in old and not (key == "ctx_size" and args.ctx):
             cfg[key] = old[key]
+    if args.no_web:
+        cfg["web_search"] = False
     cfg["host"], cfg["api_key"] = old.get("host") or "127.0.0.1", old.get("api_key")
     if old.get("access"):
         cfg["access"] = old["access"]
@@ -569,8 +630,9 @@ def cmd_new(args) -> int:
         (folder / "persona.md").write_text(persona.rstrip() + "\n")
     if template:
         (folder / "chat-template.jinja").write_text(PERSONA_WRAPPER + template)
-    shutil.copyfile(KIT / "serve.py", folder / "serve.py")
-    (folder / "serve.py").chmod(0o755)
+    for kit_file in KIT_FILES:
+        shutil.copyfile(KIT / kit_file, folder / kit_file)
+        (folder / kit_file).chmod(0o755)
     for stale in [*folder.glob("llama-*.service"), folder / "chat.py", folder / "server.log",
                   *([] if template else [folder / "chat-template.jinja"])]:
         if stale.name != unit:
@@ -585,6 +647,8 @@ def cmd_new(args) -> int:
     print(f"  context   {cfg['ctx_size']} tokens" + (f" (trained for {trained})" if trained else ""))
     print("  sampling  " + ", ".join(f"{k} {v}" for k, v in cfg["sampling"].items()))
     print(f"  persona   persona.md: {persona_from}")
+    print("  web       " + ("web_search (DuckDuckGo) and web_fetch, in the web page's chat" if cfg["web_search"]
+                            else "off (--web on `serve` turns it on)"))
     check = subprocess.run([sys.executable, str(folder / "serve.py"), "--dry-run"], capture_output=True, text=True)
     for line in check.stderr.strip().splitlines():
         if line.startswith(("llama-server:", "device:")):
@@ -778,18 +842,27 @@ def journal_tail(unit: str, since: float, lines: int = 25) -> str:
 
 
 def serve_folder(folder: Path, open_browser: bool = False, at_login: bool = False,
-                 access: str | None = None, key: bool = True) -> int:
+                 access: str | None = None, key: bool = True, web: bool | None = None) -> int:
     cfg = json.loads((folder / "config.json").read_text())
     unit_file_path, url = unit_path(folder), url_of(cfg)
     unit = unit_file_path.name
     changed = apply_network(cfg, access, key)
-    if changed:
+    web_changed = web is not None and bool(cfg.get("web_search")) != web
+    if web is not None:
+        cfg["web_search"] = web
+    if changed or web_changed:
         (folder / "config.json").write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n")
+    refreshed = refresh_kit_files(folder)
     (folder / "README.md").write_text(readme(cfg, folder, unit, (folder / "chat-template.jinja").exists()))
+    if refreshed:
+        print(f"Updated {', '.join(refreshed)} from llamakit.")
     if changed:
         print({"lan": "Now serving to your local network.",
                "docker": "Now serving to this computer and its Docker containers (Odysseus).",
                "local": "Now serving to this computer only."}[access_of(cfg)])
+    if web_changed:
+        print("Web search is on: web_search (DuckDuckGo) and web_fetch, in the web page's chat."
+              if web else "Web search is off.")
     state, _ = server_state(folder)
     if state != "running" and port_listening(cfg["port"]):
         raise ModelError(f"port {cfg['port']} is already taken by something else; "
@@ -837,7 +910,8 @@ def serve_folder(folder: Path, open_browser: bool = False, at_login: bool = Fals
 
 def cmd_serve(args) -> int:
     access = "lan" if args.lan else "docker" if args.docker else "local" if args.local else None
-    return serve_folder(find_server(args.name), args.open, args.at_login, access, key=not args.no_key)
+    web = True if args.web else False if args.no_web else None
+    return serve_folder(find_server(args.name), args.open, args.at_login, access, key=not args.no_key, web=web)
 
 
 def cmd_stop(args) -> int:
@@ -891,7 +965,9 @@ def cmd_list(_args) -> int:
             state, at_login = server_state(folder)
             if state == "running":
                 state = describe_running(cfg)
-            print(f"  {folder.name:<44} {url_of(cfg):<24} {state}{', starts at login' if at_login else ''}")
+            extras = "".join(note for note, on in ((", starts at login", at_login),
+                                                    (", web search", cfg.get("web_search"))) if on)
+            print(f"  {folder.name:<44} {url_of(cfg):<24} {state}{extras}")
             if on_lan(cfg):
                 key = f"API key {cfg['api_key']}" if cfg.get("api_key") else "no API key"
                 print(f"  {'':<44} {'  or  '.join(lan_urls(cfg)) or 'all network interfaces'}   ({key})")
@@ -929,6 +1005,8 @@ def main() -> int:
     new_net.add_argument("--docker", action="store_true", help="let Docker containers on this computer (Odysseus) use it too")
     new_net.add_argument("--lan", action="store_true", help="serve it to your local network too, protected by an API key")
     new.add_argument("--no-key", action="store_true", help="with --lan: no API key, so anyone on the network can use it")
+    new.add_argument("--no-web", action="store_true",
+                     help="leave out web search (otherwise the web page's chat can search DuckDuckGo and read pages)")
     serve = commands.add_parser("serve", help="start a server in the background (restarts it if it's running)")
     serve.add_argument("name", help="server folder name, or part of it")
     serve.add_argument("--open", action="store_true", help="open it in your browser once it's ready")
@@ -938,6 +1016,10 @@ def main() -> int:
     network.add_argument("--lan", action="store_true", help="serve it to your local network too, protected by an API key")
     network.add_argument("--local", action="store_true", help="serve it to this computer only (and drop the API key)")
     serve.add_argument("--no-key", action="store_true", help="with --lan: no API key, so anyone on the network can use it")
+    web = serve.add_mutually_exclusive_group()
+    web.add_argument("--web", action="store_true",
+                     help="let the web page's chat search DuckDuckGo (web_search) and read pages (web_fetch)")
+    web.add_argument("--no-web", action="store_true", help="turn web search off")
     commands.add_parser("ports", help="ports of the servers reachable beyond this computer (for tkoc odysseus)")
     # Listed for help only: main() hands `update` and its arguments to update-llama-cpp.py untouched.
     commands.add_parser("update", help="install or update llama.cpp's CUDA build (update --help for options)")

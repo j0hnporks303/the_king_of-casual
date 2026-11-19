@@ -557,6 +557,7 @@ Usage:
   tkoc odysseus net on|off    Its firewall half only (see: tkoc odysseus help)
   tkoc llama new <model> [--name N] [--serve --open]   A llama-server for a local model
   tkoc llama serve|stop|list  Run, stop and list them (see: tkoc llama --help)
+  tkoc llama serve <name> --web  Let its chat search the web (DuckDuckGo)
   tkoc llama update           Install or update llama.cpp's CUDA build in ~/.local
   tkoc uav [PORT|show|detect] Port and reachability analysis
   tkoc fs lock [path]         Tighten file permissions you own
