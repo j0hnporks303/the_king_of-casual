@@ -81,18 +81,43 @@ current_terminal_pid() {
 # Graphical applications, from the window manager's own list where possible.
 # Falling back to "every process with a controlling display" would sweep in
 # session infrastructure, which is exactly what must not be killed.
+#
+# Both sources are consulted and their pid lists unioned, because on Plasma
+# Wayland each one sees only part of the desktop:
+#   kdotool asks KWin directly over D-Bus and reports every window KWin
+#     manages, native Wayland and XWayland alike. On a Wayland session this
+#     is the complete list; wmctrl alone would report "nothing to close" for
+#     a full taskbar of native Wayland apps.
+#   wmctrl reads the EWMH client list from the X server. That is the whole
+#     desktop on an X11 session, but only the XWayland subset on Wayland. It
+#     remains the only option on non-KDE desktops.
+# Each source prints one pid per line; lines that are not a positive integer
+# (wmctrl's '-' for X11 apps without _NET_WM_PID, kdotool's -1 for windows
+# whose pid is unknown) are dropped by the caller's numeric filter. A source
+# that cannot run at all warns and is skipped rather than failing the whole
+# enumeration.
 graphical_pids() {
-  if command -v wmctrl >/dev/null 2>&1; then
-    wmctrl -lp 2>/dev/null | awk '{ print $3 }' | sort -un
-    return 0
-  fi
   if command -v kdotool >/dev/null 2>&1; then
-    kdotool search --name '.*' 2>/dev/null | while read -r win; do
-      kdotool getwindowpid "$win" 2>/dev/null
-    done | sort -un
-    return 0
+    # One window id per line, then the owning pid of each window. This costs
+    # one KWin script round trip per window, which is acceptable for a
+    # handful to a few dozen open applications.
+    if kdotool search --name '.*' 2>/dev/null | while read -r win; do
+        kdotool getwindowpid "$win" 2>/dev/null || true
+      done; then
+      :
+    else
+      warn "kdotool could not enumerate windows; its source was skipped"
+    fi
   fi
-  return 1
+
+  if command -v wmctrl >/dev/null 2>&1; then
+    # Columns: window id, desktop, pid, host, title.
+    if wmctrl -lp 2>/dev/null | awk '{ print $3 }'; then
+      :
+    else
+      warn "wmctrl could not enumerate windows; its source was skipped"
+    fi
+  fi
 }
 
 main() {
@@ -118,12 +143,19 @@ main() {
   local terminal_pid=""
   terminal_pid="$(current_terminal_pid || true)"
 
+  if ! command -v kdotool >/dev/null 2>&1 \
+     && ! command -v wmctrl >/dev/null 2>&1; then
+    die "neither wmctrl nor kdotool is installed, so the open windows cannot be
+enumerated safely. Install at least one with: sudo dnf install wmctrl kdotool"
+  fi
+
+  # Enumerate once: kdotool costs a KWin script round trip per window, and the
+  # list feeds both the empty check and the kill loop below.
+  local window_pids
+  window_pids="$(graphical_pids | sort -un)"
+
   local -a targets=()
   local pid name
-  if ! graphical_pids >/dev/null 2>&1; then
-    die "neither wmctrl nor kdotool is installed, so the open windows cannot be
-enumerated safely. Install one with: sudo dnf install wmctrl"
-  fi
   while read -r pid; do
     [[ "$pid" =~ ^[0-9]+$ ]] || continue
     (( pid > 1 )) || continue
@@ -132,7 +164,7 @@ enumerated safely. Install one with: sudo dnf install wmctrl"
     is_protected "$name" && continue
     [[ -n "$terminal_pid" && "$pid" == "$terminal_pid" ]] && continue
     targets[${#targets[@]}]="$pid $name"
-  done < <(graphical_pids)
+  done <<< "$window_pids"
 
   if (( ${#targets[@]} == 0 )); then
     log "nothing to close"

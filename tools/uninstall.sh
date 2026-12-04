@@ -191,6 +191,36 @@ if [[ -f "$VM_BLOCK" ]]; then
 else
   item "no VM module block installed"
 fi
+# `tkoc vm on` gives VirtualBox guests their own source address on tkoc-vm0.
+# Without the policy it is just an unused interface, but it is tkoc's, so it
+# goes. VMs stay bound to it and are offline until rebound or unbound.
+if [[ -z "${TKOC_TEST_ROOT:-}" ]] && command -v nmcli >/dev/null 2>&1 \
+  && nmcli -t -f NAME connection show 2>/dev/null | grep -Fqx tkoc-vm0; then
+  item "remove the tkoc-vm0 interface VirtualBox guests leave from"
+  item "  VMs bound to it have no network until unbound, per VM and NAT adapter N:"
+  item "    VBoxManage modifyvm <vm> --nat-bind-ipN="
+  do_it run_root nmcli connection delete tkoc-vm0
+else
+  item "no tkoc-vm0 interface"
+fi
+_vm_dns="${TKOC_TEST_ROOT:-}/etc/systemd/resolved.conf.d/91-tkoc-vm-dns.conf"
+if [[ -f "$_vm_dns" ]]; then
+  item "remove the resolved listener for VirtualBox guest DNS"
+  do_it run_root rm -f -- "$_vm_dns"
+fi
+unset _vm_dns
+# tkoc lab changes only VirtualBox settings, which are yours and stay. They are
+# listed so a lab VM is not mistaken for an ordinary one later.
+if [[ -z "${TKOC_TEST_ROOT:-}" ]] && command -v VBoxManage >/dev/null 2>&1; then
+  while IFS= read -r _lab_line; do
+    [[ "$_lab_line" =~ ^\"(.*)\"\ \{([[:xdigit:]-]{36})\}$ ]] || continue
+    case "$(VBoxManage getextradata "${BASH_REMATCH[2]}" tkoc/lab/role 2>/dev/null)" in
+      'Value: gateway'|'Value: member')
+        item "VirtualBox lab VM ${BASH_REMATCH[1]} keeps its lab settings (tkoc lab remove ${BASH_REMATCH[1]} undoes them)" ;;
+    esac
+  done < <(VBoxManage list vms 2>/dev/null)
+  unset _lab_line
+fi
 
 step "4. Services"
 item "nothing is re-enabled automatically, on purpose."

@@ -62,6 +62,10 @@ HELP
 # ────────────────────────────────────────────────────────────────
 
 FW_LEVEL="${TKOC_FW_LEVEL:-strong}"
+# Whether this run named its resolvers (--dns, --nextdns), as opposed to
+# detecting them or keeping the last run's. Only named ones need resolved
+# brought into step: the other two already match what it uses.
+DNS_NAMED=disabled
 KEEP_FIREWALLD="$(tkoc_bool_value TKOC_KEEP_FIREWALLD disabled)"
 EXTERNAL_INTERFACE="${TKOC_INTERFACE:-}"
 
@@ -92,6 +96,9 @@ parse_args() {
         ;;
       --no-dns)
         TKOC_ENFORCE_DNS=disabled; export TKOC_ENFORCE_DNS; shift
+        ;;
+      --nextdns|--nextdns=*|--next-dns|--next-dns=*)
+        tkoc_parse_nextdns_flag "$@"; shift "$TKOC_FLAG_SHIFT"
         ;;
       --interface)
         [[ $# -ge 2 ]] || die "--interface requires an interface name"
@@ -131,14 +138,28 @@ resolve_policy() {
   local ipv6 enforce_dns
 
   case "$FW_LEVEL" in
-    vanilla)  ipv6="$(tkoc_bool_value TKOC_IPV6 enabled)";  enforce_dns="$(tkoc_bool_value TKOC_ENFORCE_DNS disabled)" ;;
-    strong)   ipv6="$(tkoc_bool_value TKOC_IPV6 disabled)"; enforce_dns="$(tkoc_bool_value TKOC_ENFORCE_DNS disabled)" ;;
-    lockdown) ipv6="$(tkoc_bool_value TKOC_IPV6 disabled)"; enforce_dns=enabled ;;
+    vanilla) ipv6="$(tkoc_bool_value TKOC_IPV6 enabled)" ;;
+    *)       ipv6="$(tkoc_bool_value TKOC_IPV6 disabled)" ;;
+  esac
+
+  # --nextdns turns the pin on, so it is expanded before the pin is decided,
+  # and after IPv6 is: only an IPv6 tier gets NextDNS's IPv6 addresses.
+  tkoc_expand_nextdns "$ipv6"
+  [[ -n "${ROUTER_DNS:-}${TKOC_DNS4:-}" ]] && DNS_NAMED=enabled
+
+  case "$FW_LEVEL" in
+    lockdown) enforce_dns=enabled ;;
+    *)        enforce_dns="$(tkoc_bool_value TKOC_ENFORCE_DNS disabled)" ;;
   esac
 
   if [[ "$FW_LEVEL" == lockdown ]] \
     && [[ "$(tkoc_bool_value TKOC_ENFORCE_DNS enabled)" == disabled ]]; then
     warn "--no-dns does not apply at the lockdown tier; DNS stays pinned."
+  fi
+
+  # Before POLICY_DOT, which a saved list may set.
+  if [[ "$enforce_dns" == enabled && "$DNS_NAMED" != enabled ]] && tkoc_adopt_saved_dns; then
+    log "keeping the resolvers named last time: $ROUTER_DNS (--dns or --nextdns changes them)"
   fi
 
   POLICY_IPV6="$ipv6"
@@ -148,7 +169,7 @@ resolve_policy() {
     || die "TKOC_DNS_OVER_TLS must be yes, opportunistic, or no, got: $POLICY_DOT"
 
   MARKERS=()
-  [[ "$FW_LEVEL" == vanilla ]] || MARKERS+=( TKOC_LAN_NOISE )
+  [[ "$FW_LEVEL" == vanilla ]] || MARKERS+=( TKOC_LAN_NOISE TKOC_LOG_EGRESS )
   [[ "$POLICY_IPV6" == disabled ]] && MARKERS+=( TKOC_IPV6_OFF )
   [[ "$POLICY_DNS" == enabled ]] && MARKERS+=( TKOC_DNS_ENFORCE )
   # Without a pin nothing on 853 is dropped, so there is nothing to carve out.
@@ -454,6 +475,20 @@ apply_policy() {
   fi
 }
 
+# The pin is half of it: systemd-resolved has to ask the same resolvers the
+# same way, or every lookup it makes is one the firewall drops. The privacy
+# stage writes resolved's policy too, but only at its lockdown level, so a pin
+# named here -- `tkoc firewall strong --nextdns`, `tkoc harden strong --dns` --
+# used to leave resolved asking a resolver the firewall had just cut off. Runs
+# after the firewall, so a policy that fails to load never changes resolution.
+sync_resolved() {
+  ROUTER_DNS="${TKOC_DNS_SERVERS[*]}"
+  TKOC_DNS_OVER_TLS="$POLICY_DOT"
+  export ROUTER_DNS TKOC_DNS_OVER_TLS TKOC_ACTIVE_SNAPSHOT
+  TKOC_CATEGORY_PARENT=enabled bash "$REPO_ROOT/stages/hardening/resolved.sh" \
+    || die "the firewall now pins DNS to ${TKOC_DNS_SERVERS[*]}, but systemd-resolved could not be pointed at them"
+}
+
 summary() {
   local dns_note="" ssh_state ssh_note=""
   [[ "$POLICY_DNS" == enabled ]] \
@@ -495,6 +530,9 @@ main() {
   handle_firewalld
   install_policy
   apply_policy
+  if [[ "$POLICY_DNS" == enabled && "$DNS_NAMED" == enabled ]]; then
+    sync_resolved
+  fi
   # A fresh tier starts with guest networking off. VirtualBox NAT bypasses the
   # forward chain, so reconcile its virtual cables as part of that posture.
   if ! tkoc_bool_enabled TKOC_DRY_RUN disabled; then

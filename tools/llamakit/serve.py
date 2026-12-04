@@ -8,6 +8,10 @@ Normally `tkoc llama serve <name>` (or `llamakit serve <name>`) runs this in the
 
 With "web_search": true in config.json, llama-server also runs websearch.py from this folder, which
 gives the model web_search (DuckDuckGo) and web_fetch (read a public web page) in the web page's chat.
+With "mcp": true it also runs the servers in mcp.json: the model's own sandboxed tools (<agent>-mcp.py,
+checked against permissions.json), only while the server is local or has an API key.
+With "no_logging": true under systemd, llama-server's start-up reaches the journal (so a model that won't
+load says why) and nothing after it does; in a terminal it shows everything and keeps nothing.
 
 With "llama_server": "auto" (the default) it checks every llama-server on this machine,
 including the one Ollama ships, and runs the first one that can use a GPU.
@@ -21,6 +25,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -28,7 +33,13 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 TEMPLATE = HERE / "chat-template.jinja"   # the model's chat template plus the lines that apply persona.md
 WEBSEARCH = HERE / "websearch.py"         # the MCP server behind web_search and web_fetch
+MCP_JSON = HERE / "mcp.json"              # the model's own tools (<agent>-mcp.py), with "mcp": true
 LOOPBACK = ("127.0.0.1", "localhost", "::1")
+WRITES_CHATS = ("--log-file", "--log-prompts-dir", "--slot-save-path")  # refused while no_logging is on
+READY = re.compile(rb"listening on https?://")  # llama-server has loaded the model and takes requests
+# Flags that give the server tools beyond the two web ones: --allow-unauthenticated-tools would open them too.
+SERVER_TOOLS = ("--mcp-servers-config", "--mcp-servers-json", "--tools", "--ui-mcp-proxy", "--webui-mcp-proxy",
+                "--agent", "-ag", "--ui-mcp-proxy-allow-private-urls")
 SAMPLING_FLAGS = {
     "temperature": "--temp",
     "top_p": "--top-p",
@@ -164,12 +175,28 @@ def build_args(cfg: dict, help_text: str) -> list[str]:
         args += ["--sleep-idle-seconds", str(int(float(minutes) * 60))]
     if cfg.get("api_key"):
         args += ["--api-key", cfg["api_key"]]
+    extra_args = [str(a) for a in cfg.get("extra_args") or []]
     if cfg.get("web_search"):
-        args += web_search_args(cfg, supported)
-    return args + [str(a) for a in cfg.get("extra_args") or []]
+        args += web_search_args(cfg, supported, extra_args)
+    if cfg.get("mcp"):
+        args += agent_tool_args(cfg, supported, extra_args)
+    if cfg.get("no_logging"):
+        for arg in extra_args:
+            if arg.split("=", 1)[0] in WRITES_CHATS:
+                die(f"no_logging is on, but extra_args has {arg}, which writes to disk; remove one of them")
+    return args + extra_args
 
 
-def web_search_args(cfg: dict, supported) -> list[str]:
+def open_to_all(cfg: dict) -> bool:
+    """True when the server listens beyond this computer without an API key."""
+    return (cfg.get("host") or "127.0.0.1") not in LOOPBACK and not cfg.get("api_key")
+
+
+def flag_names(args: list[str]) -> list[str]:
+    return [a.split("=", 1)[0] for a in args]
+
+
+def web_search_args(cfg: dict, supported, extra_args: list[str] = ()) -> list[str]:
     """llama-server runs websearch.py as an MCP server, and its web page offers the model the tools."""
     if not WEBSEARCH.exists():
         warn("web search is on in config.json but websearch.py is missing; `tkoc llama serve` puts it back")
@@ -181,11 +208,47 @@ def web_search_args(cfg: dict, supported) -> list[str]:
     args = ["--mcp-servers-json", json.dumps(servers)]
     # llama-server won't offer tools beyond 127.0.0.1 without an API key unless told this network is
     # trusted. `--docker` relies on the firewall for that; `--lan --no-key` chose open access. These
-    # tools only reach public websites, never this computer or the local network.
-    if (cfg.get("host") or "127.0.0.1") not in LOOPBACK and not cfg.get("api_key") \
-            and supported("--allow-unauthenticated-tools"):
-        args.append("--allow-unauthenticated-tools")
+    # tools only reach public websites, never this computer or the local network. The flag is global,
+    # though, so it's left out when extra_args brings tools that do reach this computer.
+    if open_to_all(cfg) and supported("--allow-unauthenticated-tools"):
+        others = [f for f in flag_names(extra_args) if f in SERVER_TOOLS]
+        if others:
+            warn(f"web search stays local-only: extra_args has {others[0]}, and without an API key "
+                 "--allow-unauthenticated-tools would hand that to anyone who reaches this server")
+        else:
+            args.append("--allow-unauthenticated-tools")
     return args
+
+
+def agent_tool_args(cfg: dict, supported, extra_args: list[str]) -> list[str]:
+    """llama-server runs the servers in mcp.json (<agent>-mcp.py), and its web page offers their tools."""
+    if "--mcp-servers-config" in flag_names(extra_args):
+        return []  # extra_args already points llama-server at an MCP file
+    if not MCP_JSON.exists():
+        warn('"mcp" is on in config.json but mcp.json is missing; `tkoc llama new <model> -o <this folder> '
+             '--force --mcp` puts it back')
+        return []
+    if open_to_all(cfg):
+        warn("the model's own tools are off: this server listens beyond this computer without an API key, so "
+             "anyone who reaches it could run them. `tkoc llama serve <name> --lan` (with a key) or --local turns "
+             "them back on")
+        return []
+    if not supported("--mcp-servers-config"):
+        return []
+    return ["--mcp-servers-config", str(MCP_JSON)]
+
+
+def off_command_line(args: list[str], help_text: str) -> tuple[list[str], dict]:
+    """Move the API key and persona from the command line, which other accounts can read and the
+    journal records, to the environment. A llama-server that can't take one there gets it as before."""
+    env = {}
+    for flag, name in (("--api-key", "LLAMA_API_KEY"), ("--webui-config", "LLAMA_ARG_UI_CONFIG"),
+                       ("--chat-template-kwargs", "LLAMA_ARG_CHAT_TEMPLATE_KWARGS")):
+        if args.count(flag) == 1 and f"(env: {name})" in help_text:
+            at = args.index(flag)
+            env[name] = args[at + 1]
+            args = args[:at] + args[at + 2:]
+    return args, env
 
 
 def main():
@@ -198,7 +261,9 @@ def main():
     binary, extra, devices = pick_server(cfg)
     env = {**os.environ, **extra, **(cfg.get("env") or {})}
     help_run = subprocess.run([binary, "--help"], env=env, capture_output=True, text=True, timeout=60)
-    args = build_args(cfg, help_run.stdout + help_run.stderr)
+    help_text = help_run.stdout + help_run.stderr
+    args, private = off_command_line(build_args(cfg, help_text), help_text)
+    env.update(private)
     host = cfg.get("host") or "127.0.0.1"
     shown_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
     device = ", ".join(devices) if devices else "CPU only: no llama-server here can use a GPU, so big models will be slow"
@@ -210,12 +275,55 @@ def main():
     if cfg.get("web_search"):
         print("web search:   on (web_search: DuckDuckGo, web_fetch: read a page), in the web page's chat",
               file=sys.stderr)
+    if cfg.get("mcp") and cfg.get("agent"):
+        print(f"own tools:    {cfg['agent']}_* from {cfg['agent']}-mcp.py, checked against permissions.json",
+              file=sys.stderr)
     if dry_run:
-        env_prefix = [f"{k}={v}" for k, v in {**extra, **(cfg.get('env') or {})}.items()]
+        env_prefix = [f"{k}={v}" for k, v in {**extra, **(cfg.get('env') or {}), **private}.items()]
         print(shlex.join(env_prefix + [binary] + args))
         return
     sys.stderr.flush()
+    if cfg.get("no_logging"):
+        env.pop("LLAMA_ARG_LOG_FILE", None)
+        if not sys.stderr.isatty():  # in a terminal nothing is kept, so it can say everything there
+            sys.exit(run_quietly(binary, args, env))
     os.execve(binary, [binary] + args, env)
+
+
+def run_quietly(binary: str, args: list[str], env: dict) -> int:
+    """no_logging under systemd: let llama-server's start-up through, so a model that can't load says why,
+    then drop everything once it's listening. No chat exists before then, so none reaches the journal."""
+    child = subprocess.Popen([binary] + args, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT)
+    stopping = False
+
+    def stop(signum, _frame):
+        nonlocal stopping
+        stopping = True
+        try:
+            child.send_signal(signum)
+        except OSError:
+            pass
+
+    for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(signum, stop)
+    ready = False
+    out = sys.stderr.buffer
+    for line in child.stdout:
+        if not ready:
+            out.write(line)
+            out.flush()
+            if READY.search(line):
+                ready = True
+                print("serve.py: ready. Logging is off, so nothing more from llama-server is kept", file=sys.stderr,
+                      flush=True)
+    code = child.wait()
+    if stopping:
+        return 0
+    if ready:  # only how it ended: what it was doing is exactly what isn't kept
+        how = f"signal {signal.Signals(-code).name}" if code < 0 else f"exit code {code}"
+        print(f"serve.py: llama-server stopped ({how})", file=sys.stderr, flush=True)
+    return 128 - code if code < 0 else code
 
 
 if __name__ == "__main__":

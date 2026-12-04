@@ -118,7 +118,7 @@ HELP
       # flags stages/40-hardening.sh actually accepts.
       tkoc_print_firewall_options
       ;;
-    vanilla|basic|strong|lockdown|--vanilla|--basic|--strong|--lockdown|--ipv6|--ipv6-enabled|--ipv6-disabled|--dns|--dns-over-tls|--no-dns|--dry-run|-n|--interface|--keep-firewalld|--wireguard|--wg|--no-wireguard|--ssh|--ssh=*|--ssh-source|--ssh-source=*|--no-ssh|--yes|-y|--allow-unsupported)
+    vanilla|basic|strong|lockdown|--vanilla|--basic|--strong|--lockdown|--ipv6|--ipv6-enabled|--ipv6-disabled|--dns|--dns-over-tls|--no-dns|--nextdns|--nextdns=*|--next-dns|--next-dns=*|--dry-run|-n|--interface|--keep-firewalld|--wireguard|--wg|--no-wireguard|--ssh|--ssh=*|--ssh-source|--ssh-source=*|--no-ssh|--yes|-y|--allow-unsupported)
       _header "Applying firewall hardening"
       _stage 40-hardening "$@" ;;
     *)
@@ -159,7 +159,7 @@ Usage:
   tkoc privacy status                          Show the current posture
 
 Levels:
-  basic     remote access off, ABRT/telemetry off, crash dumps off, mDNS off
+  basic     remote access off, ABRT/telemetry off, crash dumps off, log shipping off, mDNS off
   strong    + geoclue, KDE telemetry/Baloo, dnf/flatpak review, fwupd reporting
   lockdown  + bluetooth, Samba/NFS/rpcbind, SELinux report, resolved, sysctl
 
@@ -230,6 +230,8 @@ _parse_harden_args() {
         tkoc_parse_dns_list "$2"
         export TKOC_ENFORCE_DNS=enabled ROUTER_DNS="$2"; shift 2 ;;
       --no-dns) export TKOC_ENFORCE_DNS=disabled; shift ;;
+      --nextdns|--nextdns=*|--next-dns|--next-dns=*)
+        tkoc_parse_nextdns_flag "$@"; shift "$TKOC_FLAG_SHIFT" ;;
       --dns-over-tls)
         [[ $# -ge 2 ]] || _die "--dns-over-tls requires yes, opportunistic, or no"
         tkoc_valid_dns_over_tls "$2" || _die "--dns-over-tls takes yes, opportunistic, or no, got: $2"
@@ -259,6 +261,7 @@ Options:
   --privacy basic|strong|lockdown
   --ipv6 enabled|disabled
   --dns <ip>[#name][,...] | --no-dns
+  --nextdns <profile-id>
   --dns-over-tls yes|opportunistic|no
   --dnssec yes|allow-downgrade|no
   --keep-firewalld
@@ -273,7 +276,12 @@ whole run back rather than leaving the machine half-hardened.
 --dns takes one resolver or a comma-separated list, IPv4 or IPv6. Each may end
 in #server.name, which systemd-resolved checks the certificate against when
 DNS-over-TLS is on. The firewall pin and systemd-resolved are both set from
-these, so they cannot disagree. IPv6 resolvers need --ipv6 enabled.
+these, so they cannot disagree. IPv6 resolvers need --ipv6 enabled. Later
+runs keep the same resolvers until --dns or --nextdns names others.
+
+--nextdns takes your NextDNS profile ID (the abc123 in abc123.dns.nextdns.io)
+and stands for the --dns list NextDNS gives for it, plus --dns-over-tls yes.
+It pins DNS at the strong tier too, not only at lockdown.
 HELP
         exit 0 ;;
       *)
@@ -281,6 +289,9 @@ HELP
         _die "Unknown harden option: $1" ;;
     esac
   done
+
+  # Expanded once here, so both stages are handed the same resolver list.
+  tkoc_expand_nextdns "$(tkoc_bool_value TKOC_IPV6 disabled)"
 }
 
 cmd_harden() {
@@ -293,6 +304,8 @@ cmd_harden() {
   printf '  privacy:  %s\n' "$TKOC_PRIVACY_LEVEL"
   printf '  firewall: %s\n' "$TKOC_FW_LEVEL"
   printf '  ipv6:     %s\n' "$(tkoc_bool_value TKOC_IPV6 disabled)"
+  [[ -z "${ROUTER_DNS:-}" ]] \
+    || printf '  dns:      %s (dns-over-tls %s)\n' "$ROUTER_DNS" "${TKOC_DNS_OVER_TLS:-no}"
   printf '  ssh:      %s\n' "$(tkoc_bool_value TKOC_ALLOW_SSH disabled)"
 
   tkoc_confirm "Apply this hardening profile?" \
@@ -553,11 +566,18 @@ Usage:
   tkoc install wireguard      Install WireGuard and generate a keypair
   tkoc vm on|off|status       Everything VM: guest network, services, kernel modules
   tkoc vm net|host on|off     One half of that (see: tkoc vm help)
+  tkoc lab gateway|add|status  Malware lab: VMs behind a REMnux gateway, fake internet
+  tkoc lab uplink on|off      Give the lab real internet, or take it away
+  tkoc lab revert <vm>        Back to the VM's clean snapshot after a run
   tkoc odysseus on|off|status Odysseus (Docker): its own network and model ports, then the stack
   tkoc odysseus net on|off    Its firewall half only (see: tkoc odysseus help)
-  tkoc llama new <model> [--name N] [--serve --open]   A llama-server for a local model
+  tkoc llama new <model> [title] [--serve --open]   A llama-server for an Ollama model, Modelfile or .gguf
+  tkoc llama new <model> --mcp --acp  ...with its own sandboxed tools, and as a PyCharm agent
+  tkoc llama new <model> --all  Every extra: tools, PyCharm, web search, no logging, start, open
   tkoc llama serve|stop|list  Run, stop and list them (see: tkoc llama --help)
+  tkoc llama rm <name>        Delete a server: unit, PyCharm agent, folder (asks; keeps the model)
   tkoc llama serve <name> --web  Let its chat search the web (DuckDuckGo)
+  tkoc llama serve <name> --no-logging  Keep its chats out of the journal
   tkoc llama update           Install or update llama.cpp's CUDA build in ~/.local
   tkoc uav [PORT|show|detect] Port and reachability analysis
   tkoc fs lock [path]         Tighten file permissions you own
@@ -628,6 +648,7 @@ case "$cmd" in
   # whichever came first silently swallowed the other.
   wg)             cmd_wg "$@" ;;
   vm)             cmd_vm "$@" ;;
+  lab)            _tool lab "$@" ;;
   odysseus)       cmd_odysseus "$@" ;;
   llama|llamakit) cmd_llama "$@" ;;
   uav)            cmd_uav "$@" ;;

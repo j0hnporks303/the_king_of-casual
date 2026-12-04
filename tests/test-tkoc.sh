@@ -30,6 +30,58 @@ export XDG_STATE_HOME="$HOME/.local/state"
 export TKOC_STATE_HOME="$XDG_STATE_HOME/tkoc"
 mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_STATE_HOME" "$TKOC_TEST_ROOT"
 
+# ── Nothing here may change the real system ─────────────────────
+#
+# A system command run without sudo goes to polkit, and polkit opens a password
+# window per call. Stand-ins for the commands that can do that pass read-only
+# queries through to the real tool and record anything else without running
+# it. The suite fails at the end, naming the calls, if any were recorded.
+GUARD_BIN="$TEST_AREA/guard-bin"
+ESCALATIONS="$TEST_AREA/escalations"
+mkdir -p "$GUARD_BIN"
+: > "$ESCALATIONS"
+for _tool in systemctl nmcli resolvectl firewall-cmd pkexec; do
+  _real="$(command -v "$_tool" 2>/dev/null || true)"
+  printf '#!/usr/bin/env bash\ntool=%q real=%q log=%q\n' "$_tool" "$_real" "$ESCALATIONS" > "$GUARD_BIN/$_tool"
+  cat >> "$GUARD_BIN/$_tool" <<'GUARD'
+read_only=no verb="" count=0
+for arg in "$@"; do
+  [[ "$arg" == --user ]] && read_only=yes
+  [[ "$arg" == -* ]] && continue
+  [[ -n "$verb" ]] || verb="$arg"
+  count=$((count + 1))
+done
+case "$tool" in
+  systemctl)
+    case "$verb" in
+      ""|is-active|is-enabled|is-failed|is-system-running|list-units|list-unit-files|list-sockets|list-timers|show|cat|status)
+        read_only=yes ;;
+    esac ;;
+  nmcli)
+    read_only=yes
+    for arg in "$@"; do
+      case "$arg" in add|modify|delete|up|down|reapply|connect|disconnect|reload|load|import|networking|radio) read_only=no ;; esac
+    done ;;
+  resolvectl)
+    case "$verb" in
+      ""|status|query|statistics|show-cache|show-server-state) read_only=yes ;;
+      dns|domain|default-route|llmnr|mdns|dnssec|dnsovertls|nta) (( count <= 2 )) && read_only=yes ;;
+    esac ;;
+  firewall-cmd)
+    read_only=yes
+    for arg in "$@"; do
+      case "$arg" in --state|--get-*|--list-*|--query-*) ;; *) read_only=no ;; esac
+    done ;;
+esac
+[[ "$read_only" == yes && -n "$real" ]] && exec "$real" "$@"
+printf '%s %s\n' "$tool" "$*" >> "$log"
+[[ "$tool" != pkexec ]]
+GUARD
+  chmod +x "$GUARD_BIN/$_tool"
+done
+unset _tool _real
+export PATH="$GUARD_BIN:$PATH"
+
 TKOC="$PROJECT_ROOT/tools/tkoc.sh"
 
 # ── Help and dispatch ───────────────────────────────────────────
@@ -175,6 +227,85 @@ if bash "$PROJECT_ROOT/stages/40-hardening.sh" lockdown --dns 2001:db8::53 \
 fi
 ok "resolvers the firewall cannot reach or pin are refused"
 
+# ── Named resolvers reach systemd-resolved, and stay named ──────
+
+LIVE_NFT="$TKOC_TEST_ROOT/etc/nftables/tkoc.nft"
+RESOLVED_DROP_IN="$TKOC_TEST_ROOT/etc/systemd/resolved.conf.d/90-tkoc-lockdown.conf"
+NEXTDNS_DNS_LINE='^DNS=45\.90\.28\.0#abc123\.dns\.nextdns\.io 45\.90\.30\.0#abc123\.dns\.nextdns\.io$'
+
+stage_tier lockdown --nextdns abc123
+assert_grep '^define ALLOWED_DNS4 = \{ 45\.90\.28\.0, 45\.90\.30\.0 \}' "$LIVE_NFT" \
+  "--nextdns did not pin NextDNS's IPv4 resolvers"
+refute_grep '^define ALLOWED_DNS6 = \{ 2a07' "$LIVE_NFT" \
+  "--nextdns pinned IPv6 resolvers with IPv6 off"
+assert_grep '^\s+ip daddr \$ALLOWED_DNS4 tcp dport 853 accept' "$LIVE_NFT" \
+  "--nextdns must open 853 to NextDNS"
+assert_file "$RESOLVED_DROP_IN"
+assert_grep "$NEXTDNS_DNS_LINE" "$RESOLVED_DROP_IN" "resolved was not pointed at the NextDNS profile"
+assert_grep '^DNSOverTLS=yes$' "$RESOLVED_DROP_IN" "--nextdns must turn on DNS-over-TLS in resolved"
+assert_grep '^Domains=~\.$' "$RESOLVED_DROP_IN" "resolved must send every lookup to the pinned resolvers"
+ok "--nextdns pins NextDNS over TLS, in the firewall and in resolved alike"
+
+# Without the saved list this would re-detect the resolver from this machine's
+# own resolvectl and pin it with 853 dropped.
+bash "$PROJECT_ROOT/stages/40-hardening.sh" lockdown --yes --allow-unsupported \
+  > "$TEST_AREA/keep.out" 2>&1 \
+  || { sed 's/^/    /' "$TEST_AREA/keep.out" >&2; fail "re-running lockdown without --dns failed"; }
+assert_grep '^define ALLOWED_DNS4 = \{ 45\.90\.28\.0, 45\.90\.30\.0 \}' "$LIVE_NFT" \
+  "a later run without --dns dropped the NextDNS pin"
+assert_grep '^\s+ip daddr \$ALLOWED_DNS4 tcp dport 853 accept' "$LIVE_NFT" \
+  "a later run without --dns closed 853 to NextDNS"
+TKOC_CATEGORY_PARENT=enabled bash "$PROJECT_ROOT/stages/hardening/resolved.sh" \
+  > "$TEST_AREA/resolved-keep.out" 2>&1 \
+  || { sed 's/^/    /' "$TEST_AREA/resolved-keep.out" >&2; fail "the resolved category failed"; }
+assert_grep "$NEXTDNS_DNS_LINE" "$RESOLVED_DROP_IN" \
+  "the privacy stage dropped the resolvers named last time"
+assert_grep '^DNSOverTLS=yes$' "$RESOLVED_DROP_IN" \
+  "the privacy stage turned DNS-over-TLS off for the resolvers named last time"
+ok "later runs keep the resolvers named last time, in both stages"
+
+stage_tier strong --nextdns abc123
+assert_grep '^\s+ip daddr \$ALLOWED_DNS4 udp dport 53 accept' "$LIVE_NFT" \
+  "--nextdns must pin DNS at the strong tier"
+assert_grep "$NEXTDNS_DNS_LINE" "$RESOLVED_DROP_IN" \
+  "--nextdns at the strong tier left resolved unconfigured"
+stage_tier strong --dns 192.0.2.53
+assert_grep '^DNS=192\.0\.2\.53$' "$RESOLVED_DROP_IN" \
+  "--dns at the strong tier left resolved asking a resolver the firewall drops"
+ok "a pin named at the strong tier reaches resolved too"
+
+stage_tier lockdown --ipv6 enabled --nextdns abc123
+assert_grep '^define ALLOWED_DNS6 = \{ 2a07:a8c0::, 2a07:a8c1:: \}' "$LIVE_NFT" \
+  "--nextdns with IPv6 on did not pin NextDNS's IPv6 resolvers"
+ok "--nextdns adds NextDNS's IPv6 resolvers when IPv6 is on"
+
+for bad_args in '--nextdns' '--nextdns=' '--nextdns bad.id' '--nextdns abc123 --dns 192.0.2.53' \
+    '--dns 192.0.2.53 --next-dns abc123' '--nextdns abc123 --dns-over-tls no'; do
+  # shellcheck disable=SC2086 # each case is a list of arguments
+  if bash "$PROJECT_ROOT/stages/40-hardening.sh" lockdown $bad_args \
+      --yes --allow-unsupported >/dev/null 2>&1; then
+    fail "the firewall stage accepted: $bad_args"
+  fi
+done
+ok "a missing or malformed profile ID, or one that conflicts, is refused"
+
+rm -rf "$TKOC_TEST_ROOT"; mkdir -p "$TKOC_TEST_ROOT"
+bash "$TKOC" firewall --next-dns=abc123 lockdown --yes --allow-unsupported \
+  > "$TEST_AREA/fw-nextdns.out" 2>&1 \
+  || { sed 's/^/    /' "$TEST_AREA/fw-nextdns.out" >&2; fail "tkoc firewall --next-dns=... failed"; }
+assert_grep "$NEXTDNS_DNS_LINE" "$RESOLVED_DROP_IN" "tkoc firewall did not pass --next-dns through"
+
+bash "$TKOC" harden lockdown --nextdns abc123 --dry-run --allow-unsupported \
+  > "$TEST_AREA/harden-nextdns.out" 2>&1 \
+  || { sed 's/^/    /' "$TEST_AREA/harden-nextdns.out" >&2; fail "tkoc harden --nextdns --dry-run failed"; }
+assert_grep 'dns: +45\.90\.28\.0#abc123\.dns\.nextdns\.io,45\.90\.30\.0#abc123\.dns\.nextdns\.io \(dns-over-tls yes\)' \
+  "$TEST_AREA/harden-nextdns.out" "tkoc harden did not show the NextDNS resolvers it will pin"
+if bash "$TKOC" harden lockdown --nextdns abc123 --dns 192.0.2.53 --dry-run --allow-unsupported \
+    >/dev/null 2>&1; then
+  fail "tkoc harden accepted --nextdns together with --dns"
+fi
+ok "tkoc firewall and tkoc harden both take --nextdns"
+
 stage_tier strong --ssh-source 192.168.8.0/24
 assert_grep '^define SSH_SOURCE = \{ 192\.168\.8\.0/24 \}' "$TKOC_TEST_ROOT/etc/nftables/tkoc.nft" \
   "the SSH source was not rendered"
@@ -282,7 +413,7 @@ set -e
 case "$1" in
   list) printf '"test" {11111111-1111-1111-1111-111111111111}\n' ;;
   showvminfo)
-    printf 'VMState="poweroff"\nnic1="nat"\ncableconnected1="%s"\n' "$(cat "$FAKE_VBOX_CABLE")"
+    printf 'VMState="%s"\nnic1="nat"\ncableconnected1="%s"\n' "${FAKE_VBOX_STATE:-poweroff}" "$(cat "$FAKE_VBOX_CABLE")"
     ;;
   getextradata)
     if [[ -f "$FAKE_VBOX_RESTORE" ]]; then printf 'Value: on\n'; else printf 'No value set!\n'; fi
@@ -290,13 +421,19 @@ case "$1" in
   setextradata)
     if [[ "${4:-}" == on ]]; then printf 'on\n' > "$FAKE_VBOX_RESTORE"; else rm -f "$FAKE_VBOX_RESTORE"; fi
     ;;
-  modifyvm) printf '%s\n' "$4" > "$FAKE_VBOX_CABLE" ;;
+  modifyvm)
+    case "$3" in
+      --cable-connected*) printf '%s\n' "$4" > "$FAKE_VBOX_CABLE" ;;
+      *) printf '%s\n' "${@:3}" >> "$FAKE_VBOX_MODIFY" ;;
+    esac
+    ;;
   *) exit 1 ;;
 esac
 FAKE_VBOX
 chmod +x "$TEST_AREA/fakebin/VBoxManage"
 export FAKE_VBOX_CABLE="$TEST_AREA/vbox-cable"
 export FAKE_VBOX_RESTORE="$TEST_AREA/vbox-restore"
+export FAKE_VBOX_MODIFY="$TEST_AREA/vbox-modify"
 export TKOC_TEST_VBOX=enabled
 export PATH="$TEST_AREA/fakebin:$PATH"
 bash "$PROJECT_ROOT/tools/vm-net.sh" off --yes >/dev/null
@@ -305,8 +442,258 @@ bash "$PROJECT_ROOT/tools/vm-net.sh" off --yes >/dev/null
 bash "$PROJECT_ROOT/tools/vm-net.sh" on --yes >/dev/null
 [[ "$(cat "$FAKE_VBOX_CABLE")" == on && ! -f "$FAKE_VBOX_RESTORE" ]] \
   || fail "vm net on did not restore the VirtualBox adapter"
-unset TKOC_TEST_VBOX FAKE_VBOX_CABLE FAKE_VBOX_RESTORE
-ok "vm net controls VirtualBox NAT adapters"
+assert_grep '^--nat-bind-ip1=10\.254\.254\.1$' "$FAKE_VBOX_MODIFY" \
+  "vm net on did not bind the NAT adapter to the policy's VM source address"
+assert_grep '^--nat-dns-host-resolver1=on$' "$FAKE_VBOX_MODIFY" \
+  "vm net on bound the NAT adapter without moving its DNS to the host resolver"
+assert_grep '^DNSStubListenerExtra=10\.254\.254\.1$' "$TKOC_TEST_ROOT/etc/systemd/resolved.conf.d/91-tkoc-vm-dns.conf" \
+  "vm net on did not give resolved a listener for guest DNS"
+ok "vm net controls VirtualBox NAT adapters and binds them off the LAN"
+
+# A running VM cannot be rebound, so a cable tkoc took out must stay out.
+bash "$PROJECT_ROOT/tools/vm-net.sh" off --yes >/dev/null
+FAKE_VBOX_STATE=running bash "$PROJECT_ROOT/tools/vm-net.sh" on --yes > "$TEST_AREA/vbox-running.out" 2>&1 \
+  || { sed 's/^/    /' "$TEST_AREA/vbox-running.out" >&2; fail "vm net on failed with a running VM"; }
+[[ "$(cat "$FAKE_VBOX_CABLE")" == off ]] \
+  || fail "vm net on reconnected a running VM it could not bind"
+assert_grep 'cannot be bound now' "$TEST_AREA/vbox-running.out" \
+  "vm net on did not say why the running VM stayed disconnected"
+bash "$PROJECT_ROOT/tools/vm-net.sh" on --yes >/dev/null
+[[ "$(cat "$FAKE_VBOX_CABLE")" == on ]] || fail "vm net on did not reconnect the VM once it was off"
+unset TKOC_TEST_VBOX FAKE_VBOX_CABLE FAKE_VBOX_RESTORE FAKE_VBOX_MODIFY
+ok "a running VM that cannot be bound is left disconnected"
+
+# ── tkoc lab: a malware lab behind a gateway ────────────────────
+#
+# A fake VirtualBox with two VMs, kept as files: "gw" becomes the gateway and
+# "victim" a lab member. vm-net runs against the same fake, to show that
+# `tkoc vm on` never plugs the lab's uplink back in.
+LAB_BIN="$TEST_AREA/lab-bin"
+export FAKE_LAB="$TEST_AREA/fake-lab"
+mkdir -p "$LAB_BIN" "$FAKE_LAB/vms" "$FAKE_LAB/extra" "$FAKE_LAB/snaps"
+cat > "$LAB_BIN/VBoxManage" <<'FAKE_LAB_VBOX'
+#!/usr/bin/env bash
+set -euo pipefail
+d="$FAKE_LAB"
+printf '%s\n' "$*" >> "$d/log"
+vm_file() {
+  local f
+  [[ -f "$d/vms/$1" ]] && { printf '%s' "$d/vms/$1"; return 0; }
+  for f in "$d"/vms/*; do grep -qxF "name=\"$1\"" "$f" && { printf '%s' "$f"; return 0; }; done
+  return 1
+}
+set_key() {
+  if grep -q "^$2=" "$1"; then sed -i "s|^$2=.*|$2=\"$3\"|" "$1"; else printf '%s="%s"\n' "$2" "$3" >> "$1"; fi
+}
+case "$1" in
+  list)
+    for f in "$d"/vms/*; do
+      printf '"%s" {%s}\n' "$(sed -n 's/^name="\(.*\)"$/\1/p' "$f")" "$(basename -- "$f")"
+    done ;;
+  showvminfo) f="$(vm_file "$2")" || exit 1; cat "$f" ;;
+  getextradata)
+    f="$(vm_file "$2")" || exit 1; k="$(basename -- "$f")_${3//\//_}"
+    if [[ -f "$d/extra/$k" ]]; then printf 'Value: %s\n' "$(cat "$d/extra/$k")"; else printf 'No value set!\n'; fi ;;
+  setextradata)
+    f="$(vm_file "$2")" || exit 1; k="$(basename -- "$f")_${3//\//_}"
+    if [[ -n "${4:-}" ]]; then printf '%s' "$4" > "$d/extra/$k"; else rm -f "$d/extra/$k"; fi ;;
+  modifyvm)
+    f="$(vm_file "$2")" || exit 1
+    # Both spellings: --opt=value and --opt value.
+    args=() pending=""
+    for a in "${@:3}"; do
+      if [[ -n "$pending" ]]; then args+=("$pending=$a"); pending=""
+      elif [[ "$a" == --*=* ]]; then args+=("$a")
+      else pending="$a"; fi
+    done
+    for a in "${args[@]}"; do
+      k="${a%%=*}"; k="${k#--}"; v="${a#*=}"
+      case "$k" in
+        nic[0-9]*|intnet[0-9]*) set_key "$f" "$k" "$v" ;;
+        cable-connected*) set_key "$f" "cableconnected${k#cable-connected}" "$v" ;;
+        clipboard-mode) set_key "$f" clipboard "$v" ;;
+        drag-and-drop) set_key "$f" draganddrop "$v" ;;
+        bridge-adapter*) set_key "$f" "bridgeadapter${k#bridge-adapter}" "$v" ;;
+        host-only-adapter*) set_key "$f" "hostonlyadapter${k#host-only-adapter}" "$v" ;;
+        nat-bind-ip*)
+          cfg="$(sed -n 's/^CfgFile="\(.*\)"$/\1/p' "$f")"
+          printf '<?xml version="1.0"?>\n<VirtualBox xmlns="http://www.virtualbox.org/"><Machine><Hardware><Network><Adapter slot="%s"><NAT hostip="%s"/></Adapter></Network></Hardware></Machine></VirtualBox>\n' \
+            "$(( ${k#nat-bind-ip} - 1 ))" "$v" > "$cfg" ;;
+      esac
+    done ;;
+  controlvm)
+    f="$(vm_file "$2")" || exit 1
+    case "$3" in
+      setlinkstate*) set_key "$f" "cableconnected${3#setlinkstate}" "$4" ;;
+      poweroff) set_key "$f" VMState poweroff ;;
+      *) exit 1 ;;
+    esac ;;
+  snapshot)
+    f="$(vm_file "$2")" || exit 1; s="$d/snaps/$(basename -- "$f")"
+    case "$3" in
+      take) printf '%s\n' "$4" >> "$s" ;;
+      delete) { grep -vxF "$4" "$s" || true; } > "$s.new"; mv "$s.new" "$s" ;;
+      restore) grep -qxF "$4" "$s" || exit 1; printf '%s\n' "$4" > "$d/restored-$(basename -- "$f")" ;;
+      list)
+        [[ -s "$s" ]] || { printf 'This machine does not have any snapshots\n'; exit 1; }
+        i=0
+        while IFS= read -r n; do
+          if (( i == 0 )); then printf 'SnapshotName="%s"\n' "$n"; else printf 'SnapshotName-%s="%s"\n' "$i" "$n"; fi
+          i=$((i + 1))
+        done < "$s" ;;
+      *) exit 1 ;;
+    esac ;;
+  sharedfolder) f="$(vm_file "$3")" || exit 1; sed -i "/^SharedFolderNameMachineMapping[0-9]*=\"${4#--name=}\"$/d" "$f" ;;
+  storageattach) vm_file "$2" >/dev/null || exit 1 ;;
+  *) exit 1 ;;
+esac
+FAKE_LAB_VBOX
+cat > "$LAB_BIN/genisoimage" <<'FAKE_ISO'
+#!/usr/bin/env bash
+out="" dir=""
+while (( $# > 0 )); do
+  case "$1" in -o|-V) [[ "$1" == -o ]] && out="$2"; shift 2 ;; -*) shift ;; *) dir="$1"; shift ;; esac
+done
+cp -- "$dir/lab.env" "$FAKE_LAB/iso-lab.env"
+cmp -s -- "$dir/lab-gateway.sh" "$FAKE_LAB_GATEWAY_SCRIPT" || exit 1
+: > "$out"
+FAKE_ISO
+chmod +x "$LAB_BIN/VBoxManage" "$LAB_BIN/genisoimage"
+export FAKE_LAB_GATEWAY_SCRIPT="$PROJECT_ROOT/config/lab/lab-gateway.sh"
+cat > "$FAKE_LAB/vms/22222222-2222-2222-2222-222222222222" <<EOF
+name="gw"
+UUID="22222222-2222-2222-2222-222222222222"
+CfgFile="$FAKE_LAB/gw.vbox"
+VMState="poweroff"
+storagecontrollername0="IDE"
+storagecontrollertype0="PIIX4"
+"IDE-0-0"="emptydrive"
+nic1="nat"
+natnet1="nat"
+cableconnected1="on"
+macaddress1="0800270000AA"
+nic2="none"
+macaddress2="0800270000BB"
+nic3="bridged"
+bridgeadapter3="enp42s0"
+cableconnected3="on"
+nic4="none"
+clipboard="bidirectional"
+draganddrop="bidirectional"
+EOF
+cat > "$FAKE_LAB/vms/33333333-3333-3333-3333-333333333333" <<EOF
+name="victim"
+UUID="33333333-3333-3333-3333-333333333333"
+CfgFile="$FAKE_LAB/victim.vbox"
+VMState="poweroff"
+nic1="nat"
+natnet1="nat"
+cableconnected1="on"
+nic2="hostonly"
+hostonlyadapter2="vboxnet0"
+cableconnected2="off"
+clipboard="bidirectional"
+draganddrop="bidirectional"
+SharedFolderNameMachineMapping1="loot"
+SharedFolderPathMachineMapping1="/home/me/loot"
+EOF
+lab() { PATH="$LAB_BIN:$PATH" TKOC_TEST_VBOX=enabled bash "$PROJECT_ROOT/tools/lab.sh" "$@"; }
+lab_field() { sed -n "s/^$2=\"\(.*\)\"$/\1/p" "$FAKE_LAB/vms/$1"; }
+GW=22222222-2222-2222-2222-222222222222
+VICTIM=33333333-3333-3333-3333-333333333333
+extra() { cat "$FAKE_LAB/extra/${1}_${2//\//_}" 2>/dev/null || true; }
+
+TKOC_TEST_VBOX='' bash "$PROJECT_ROOT/tools/lab.sh" status > "$TEST_AREA/lab-guard.out" 2>&1 \
+  && fail "tkoc lab touched VirtualBox under the test root without a fake"
+assert_grep 'test root' "$TEST_AREA/lab-guard.out" "tkoc lab did not say why it refused under the test root"
+
+lab gateway gw --yes > "$TEST_AREA/lab-gw.out" 2>&1 \
+  || { sed 's/^/    /' "$TEST_AREA/lab-gw.out" >&2; fail "tkoc lab gateway failed"; }
+[[ "$(lab_field "$GW" nic1)" == nat && "$(lab_field "$GW" cableconnected1)" == off ]] \
+  || fail "lab gateway left the uplink plugged in"
+grep -q 'hostip="10.254.254.1"' "$FAKE_LAB/gw.vbox" || fail "lab gateway did not bind the uplink off the LAN"
+[[ "$(lab_field "$GW" nic2)" == intnet && "$(lab_field "$GW" intnet2)" == tkoc-lab ]] \
+  || fail "lab gateway did not put nic 2 on the lab network"
+[[ "$(lab_field "$GW" nic3)" == none ]] || fail "lab gateway kept a bridged adapter"
+[[ "$(lab_field "$GW" clipboard)" == disabled && "$(lab_field "$GW" draganddrop)" == disabled ]] \
+  || fail "lab gateway left the clipboard or drag-and-drop on"
+[[ "$(extra "$GW" tkoc/lab/role)" == gateway ]] || fail "lab gateway did not record the role"
+[[ "$(extra "$GW" tkoc/lab/saved-nics)" == '1=nat,on;3=bridged:enp42s0,on;' ]] \
+  || fail "lab gateway did not record the adapters it replaced: $(extra "$GW" tkoc/lab/saved-nics)"
+assert_grep '^LAB_MAC=08:00:27:00:00:bb$' "$FAKE_LAB/iso-lab.env" "the setup disc names the wrong lab adapter"
+assert_grep '^UPLINK_MAC=08:00:27:00:00:aa$' "$FAKE_LAB/iso-lab.env" "the setup disc names the wrong uplink"
+assert_grep '^UPLINK_DNS=10\.0\.2\.3$' "$FAKE_LAB/iso-lab.env" "the setup disc has the wrong uplink DNS"
+assert_grep '^storageattach 2{8}-.* --storagectl=IDE --port=0 --device=0 --type=dvddrive' "$FAKE_LAB/log" \
+  "lab gateway did not put the setup disc in the gateway's empty drive"
+lab gateway gw --yes >/dev/null 2>&1 || fail "re-running lab gateway failed"
+[[ "$(extra "$GW" tkoc/lab/saved-nics)" == '1=nat,on;3=bridged:enp42s0,on;' ]] \
+  || fail "re-running lab gateway overwrote the adapters it first recorded"
+ok "tkoc lab gateway: uplink bound and unplugged, lab adapter, host channels off, setup disc"
+
+# The rules the gateway loads, rendered from the disc's settings.
+gw_rules() { TKOC_LAB_IF=lab0 TKOC_LAB_UPLINK_IF=up0 bash "$PROJECT_ROOT/config/lab/lab-gateway.sh" rules "$1" "$FAKE_LAB/iso-lab.env"; }
+gw_rules sealed > "$TEST_AREA/rules-sealed"
+gw_rules fake > "$TEST_AREA/rules-fake"
+gw_rules real > "$TEST_AREA/rules-real"
+refute_grep 'ACCEPT|REDIRECT|DNAT|MASQUERADE' "$TEST_AREA/rules-sealed" "the sealed gateway answers or forwards something"
+assert_grep '^-A TKOC-LAB-IN -i lab0 -j DROP$' "$TEST_AREA/rules-sealed" "the sealed gateway does not drop the lab"
+assert_grep '^-A TKOC-LAB-PRE -i lab0 -p tcp -j REDIRECT' "$TEST_AREA/rules-fake" "fake mode does not catch every TCP port"
+assert_grep '^-A TKOC-LAB-PRE -i lab0 -p udp -j REDIRECT' "$TEST_AREA/rules-fake" "fake mode does not catch every UDP port"
+refute_grep 'FWD.*ACCEPT|MASQUERADE' "$TEST_AREA/rules-fake" "fake mode forwards lab traffic"
+assert_grep '^-A TKOC-LAB-POST -s 10\.66\.0\.1/24 -o up0 -j MASQUERADE$' "$TEST_AREA/rules-real" "real mode does not masquerade"
+assert_grep '^-A TKOC-LAB-PRE -i lab0 -p udp --dport 53 -j DNAT --to-destination 10\.0\.2\.3$' "$TEST_AREA/rules-real" \
+  "real mode does not send lab DNS to the uplink's resolver"
+private="$(grep -n 'FWD -i lab0 -d 0\.0\.0\.0/8,10\.0\.0\.0/8.*192\.168\.0\.0/16.* -j DROP$' "$TEST_AREA/rules-real" | cut -d: -f1)"
+open="$(grep -n '^-A TKOC-LAB-FWD -i lab0 -o up0 -j ACCEPT$' "$TEST_AREA/rules-real" | cut -d: -f1)"
+[[ -n "$private" && -n "$open" ]] && (( private < open )) || fail "real mode forwards the lab before refusing private ranges"
+ok "the gateway's rules: sealed answers nothing, fake forwards nothing, real refuses private ranges"
+
+lab add victim --yes > "$TEST_AREA/lab-add.out" 2>&1 \
+  || { sed 's/^/    /' "$TEST_AREA/lab-add.out" >&2; fail "tkoc lab add failed"; }
+[[ "$(lab_field "$VICTIM" nic1)" == intnet && "$(lab_field "$VICTIM" intnet1)" == tkoc-lab \
+   && "$(lab_field "$VICTIM" cableconnected1)" == on ]] || fail "lab add did not put the VM on the lab network"
+[[ "$(lab_field "$VICTIM" nic2)" == none ]] || fail "lab add left a second adapter"
+[[ "$(lab_field "$VICTIM" clipboard)" == disabled ]] || fail "lab add left the clipboard on"
+grep -q '^SharedFolderNameMachineMapping' "$FAKE_LAB/vms/$VICTIM" && fail "lab add left a shared folder"
+grep -qxF tkoc-lab-clean "$FAKE_LAB/snaps/$VICTIM" || fail "lab add took no clean snapshot"
+lab add gw --yes >/dev/null 2>&1 && fail "lab add accepted the gateway as a member"
+lab gateway victim --yes >/dev/null 2>&1 && fail "lab gateway accepted a lab member"
+ok "tkoc lab add: one lab adapter, host channels off, clean snapshot"
+
+lab uplink on < /dev/null >/dev/null 2>&1 && fail "lab uplink on did not ask first"
+[[ "$(lab_field "$GW" cableconnected1)" == off ]] || fail "lab uplink on plugged in without asking"
+lab uplink on --yes >/dev/null 2>&1 || fail "lab uplink on --yes failed"
+[[ "$(lab_field "$GW" cableconnected1)" == on ]] || fail "lab uplink on did not plug the uplink in"
+# A `tkoc vm off` and `on` later, the uplink must still be out.
+PATH="$LAB_BIN:$PATH" TKOC_TEST_VBOX=enabled bash "$PROJECT_ROOT/tools/vm-net.sh" off --yes >/dev/null
+PATH="$LAB_BIN:$PATH" TKOC_TEST_VBOX=enabled bash "$PROJECT_ROOT/tools/vm-net.sh" on --yes > "$TEST_AREA/lab-vmon.out" 2>&1
+[[ "$(lab_field "$GW" cableconnected1)" == off ]] || fail "tkoc vm on plugged the lab uplink back in"
+assert_grep 'lab uplink left unplugged' "$TEST_AREA/lab-vmon.out" "tkoc vm on did not say it left the lab uplink out"
+[[ "$(lab_field "$GW" cableconnected2)" == on && "$(lab_field "$VICTIM" cableconnected1)" == on ]] \
+  || fail "tkoc vm on did not reconnect the lab network"
+lab uplink on --yes >/dev/null 2>&1 && lab uplink off >/dev/null 2>&1
+[[ "$(lab_field "$GW" cableconnected1)" == off ]] || fail "lab uplink off did not unplug the uplink"
+ok "the lab uplink is plugged in only by tkoc lab uplink on, never by tkoc vm on"
+
+sed -i 's/^VMState=.*/VMState="running"/' "$FAKE_LAB/vms/$VICTIM"
+lab revert victim --yes >/dev/null 2>&1 || fail "lab revert failed"
+[[ "$(lab_field "$VICTIM" VMState)" == poweroff && -f "$FAKE_LAB/restored-$VICTIM" ]] \
+  || fail "lab revert did not power off and restore the clean snapshot"
+lab status > "$TEST_AREA/lab-status.out" 2>&1 || fail "lab status failed"
+assert_grep 'gateway: +gw' "$TEST_AREA/lab-status.out" "lab status does not show the gateway"
+assert_grep 'member: +victim' "$TEST_AREA/lab-status.out" "lab status does not show the member"
+assert_grep 'unplugged -- fake internet' "$TEST_AREA/lab-status.out" "lab status does not show the uplink state"
+lab remove victim --dry-run --yes >/dev/null 2>&1 || fail "lab remove --dry-run failed"
+[[ "$(lab_field "$VICTIM" nic1)" == intnet ]] || fail "lab remove --dry-run changed the VM"
+lab remove victim --yes >/dev/null 2>&1 || fail "lab remove failed"
+[[ "$(lab_field "$VICTIM" nic1)" == nat && "$(lab_field "$VICTIM" nic2)" == hostonly \
+   && "$(lab_field "$VICTIM" hostonlyadapter2)" == vboxnet0 && "$(lab_field "$VICTIM" cableconnected2)" == off ]] \
+  || fail "lab remove did not put the previous adapters back"
+grep -q 'hostip="10.254.254.1"' "$FAKE_LAB/victim.vbox" || fail "lab remove restored NAT without binding it off the LAN"
+[[ -z "$(extra "$VICTIM" tkoc/lab/role)" && "$(lab_field "$VICTIM" clipboard)" == disabled ]] \
+  || fail "lab remove kept the role, or turned host channels back on"
+unset FAKE_LAB FAKE_LAB_GATEWAY_SCRIPT
+ok "tkoc lab revert, status and remove"
 
 # `tkoc vm on|off` drives both halves; `vm net` alone must leave the host alone.
 VM_BLOCK="$TKOC_TEST_ROOT/etc/modprobe.d/tkoc-vm-block.conf"
@@ -649,5 +1036,11 @@ PATH="$TEST_AREA/bin:$PATH" bash "$PROJECT_ROOT/tools/uninstall.sh" --apply > "$
 refute_grep '# >>> tkoc >>>' "$TKOC_TEST_ROOT/etc/sysconfig/nftables.conf" \
   "uninstall --apply left the boot include behind"
 ok "uninstall --apply removes the policy and the boot include"
+
+if [[ -s "$ESCALATIONS" ]]; then
+  sed 's/^/    /' "$ESCALATIONS" >&2
+  fail "the suite tried to change the real system (each of these would have asked for a password)"
+fi
+ok "nothing tried to change the real system"
 
 printf '\nall tests passed\n'

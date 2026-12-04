@@ -428,6 +428,104 @@ tkoc_parse_dns_list() {
   (( ${#TKOC_DNS_SERVERS[@]} > 0 )) || die "no DNS resolver given"
 }
 
+# --nextdns <profile-id> is shorthand for the resolver list NextDNS gives for
+# systemd-resolved: its two anycast addresses per family, each named
+# <profile-id>.dns.nextdns.io, over DNS-over-TLS. That name is how NextDNS
+# knows which profile a query belongs to, and it travels only in the TLS
+# handshake. Over plain DNS the same addresses still answer, but without your
+# profile (short of a linked IP), so the shorthand implies TLS and refuses to
+# run without it.
+TKOC_NEXTDNS_ADDR4=( 45.90.28.0 45.90.30.0 )
+TKOC_NEXTDNS_ADDR6=( 2a07:a8c0:: 2a07:a8c1:: )
+
+# A profile ID becomes one label of the server name, so it must be one.
+tkoc_valid_nextdns_id() {
+  [[ "$1" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]]
+}
+
+# The --dns list a profile stands for. IPv6 addresses only when IPv6 is on: at
+# an IPv6-off tier they would be configured but never reached.
+tkoc_nextdns_servers() {
+  local id="$1" ipv6="$2" address list=""
+  local -a addresses=( "${TKOC_NEXTDNS_ADDR4[@]}" )
+  [[ "$ipv6" == enabled ]] && addresses+=( "${TKOC_NEXTDNS_ADDR6[@]}" )
+  for address in "${addresses[@]}"; do
+    list="${list:+$list,}$address#$id.dns.nextdns.io"
+  done
+  printf '%s' "$list"
+}
+
+# Call as: tkoc_parse_nextdns_flag "$@"
+# Returns 0 when "$1" was --nextdns (or --next-dns), 1 otherwise, and reports
+# the arguments it consumed in TKOC_FLAG_SHIFT, as tkoc_parse_ssh_flag does.
+tkoc_parse_nextdns_flag() {
+  TKOC_FLAG_SHIFT=1
+  case "$1" in
+    --nextdns=*|--next-dns=*) TKOC_NEXTDNS="${1#*=}" ;;
+    --nextdns|--next-dns)
+      [[ $# -ge 2 && "$2" != -* ]] \
+        || die "$1 requires your NextDNS profile ID (the part before .dns.nextdns.io)"
+      TKOC_NEXTDNS="$2"; TKOC_FLAG_SHIFT=2 ;;
+    *) return 1 ;;
+  esac
+  tkoc_valid_nextdns_id "$TKOC_NEXTDNS" \
+    || die "not a NextDNS profile ID: '$TKOC_NEXTDNS' (give the ID alone, such as abc123)"
+  export TKOC_NEXTDNS
+}
+
+# Turn --nextdns into what --dns and --dns-over-tls would have said, once the
+# IPv6 posture is known. Each entry point calls this after parsing, so stages
+# only ever see a resolver list; clearing TKOC_NEXTDNS stops a stage started
+# from that entry point expanding it a second time.
+tkoc_expand_nextdns() {
+  local ipv6="$1"
+  [[ -n "${TKOC_NEXTDNS:-}" ]] || return 0
+  [[ -z "${ROUTER_DNS:-}" ]] || die "--nextdns and --dns both name resolvers; give one of them"
+  [[ "${TKOC_DNS_OVER_TLS:-yes}" != no ]] \
+    || die "--nextdns needs DNS-over-TLS: your profile ID only travels in the TLS server name"
+  ROUTER_DNS="$(tkoc_nextdns_servers "$TKOC_NEXTDNS" "$ipv6")"
+  TKOC_DNS_OVER_TLS="${TKOC_DNS_OVER_TLS:-yes}"
+  TKOC_ENFORCE_DNS=enabled
+  export ROUTER_DNS TKOC_DNS_OVER_TLS TKOC_ENFORCE_DNS
+  unset TKOC_NEXTDNS
+}
+
+# The systemd-resolved policy written by stages/hardening/resolved.sh.
+TKOC_RESOLVED_DROP_IN_DIR=/etc/systemd/resolved.conf.d
+TKOC_RESOLVED_DROP_IN=90-tkoc-lockdown.conf
+
+# The resolvers a previous run named, with --dns or --nextdns, read back from
+# the resolved policy that run wrote. A run that names none keeps them.
+# Detection cannot stand in for this: it finds the pinned address in resolvectl
+# but not its TLS server name or transport, so a plain `tkoc firewall lockdown`
+# would pin it with 853 dropped, while resolved, still told to use TLS, would
+# resolve nothing.
+#
+# Sets and exports ROUTER_DNS, and TKOC_DNS_OVER_TLS unless a flag already chose
+# it. Returns 1 and changes nothing when no list was saved, or when the saved
+# one holds an entry --dns would refuse.
+tkoc_adopt_saved_dns() {
+  local file="${TKOC_TEST_ROOT:-}$TKOC_RESOLVED_DROP_IN_DIR/$TKOC_RESOLVED_DROP_IN"
+  local servers dot entry
+  local -a entries=()
+  [[ -r "$file" ]] || return 1
+  servers="$(awk -F= '$1 == "DNS" { sub(/^DNS=/, ""); printf "%s ", $0 }' "$file")"
+  dot="$(awk -F= '$1 == "DNSOverTLS" { value = $2 } END { print value }' "$file")"
+  read -r -a entries <<<"$servers" || true
+  (( ${#entries[@]} > 0 )) || return 1
+  for entry in "${entries[@]}"; do
+    tkoc_valid_dns_server "$entry" || {
+      warn "ignoring the resolvers saved in $file: $entry is not a valid resolver"
+      return 1
+    }
+  done
+  ROUTER_DNS="${entries[*]}"
+  if [[ -z "${TKOC_DNS_OVER_TLS:-}" ]] && tkoc_valid_dns_over_tls "$dot"; then
+    TKOC_DNS_OVER_TLS="$dot"
+  fi
+  export ROUTER_DNS TKOC_DNS_OVER_TLS
+}
+
 # Reduce a git remote URL to a comparable host/owner/repo identity, so the same
 # repository reached over SSH and over HTTPS compares equal.
 #
@@ -549,7 +647,11 @@ tkoc_print_firewall_options() {
   --ipv6-enabled, --ipv6-disabled   Shorthand for the above
   --interface <name>                Override the detected external interface
   --dns <ip>[#name][,...]           Pin DNS to ONLY these resolvers (forced at lockdown);
-                                    IPv4 or IPv6, #name is the DNS-over-TLS server name
+                                    IPv4 or IPv6, #name is the DNS-over-TLS server name.
+                                    Later runs keep these until --dns or --nextdns
+                                    names others
+  --nextdns <profile-id>            Pin DNS to your NextDNS profile over TLS: the
+                                    --dns list NextDNS gives, plus --dns-over-tls yes
   --dns-over-tls yes|opportunistic|no
                                     Allow DNS-over-TLS to the pinned resolvers (default no)
   --no-dns                          Do not pin DNS (ignored at lockdown)
@@ -589,7 +691,24 @@ run_or_print() {
 # TKOC_TEST_ROOT is a user-owned sandbox by construction, so escalating inside
 # one is both unnecessary and hostile: it turns `./tests/test-tkoc.sh` into a
 # password prompt, and in CI into a hang.
+# Under a test root only files inside it may change. run_root drops sudo there
+# but would still run the command, as the user, and a system command run that
+# way goes to polkit: one password window per call. So those are reported on
+# stderr and not run, whichever code path asked for them.
+_tkoc_test_root_refuses() {
+  case "$1" in
+    systemctl) [[ " $* " != *" --user "* ]] ;;
+    nmcli|nft|sysctl|modprobe|rmmod|resolvectl|firewall-cmd|pkill|udevadm|pkexec|sudo \
+      |timedatectl|hostnamectl|loginctl|busctl) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 run_root() {
+  if [[ -n "${TKOC_TEST_ROOT:-}" ]] && _tkoc_test_root_refuses "$@"; then
+    printf '[tkoc][test-root] not run: %s\n' "$*" >&2
+    return 0
+  fi
   if [[ ${EUID:-$(id -u)} -eq 0 || -n "${TKOC_TEST_ROOT:-}" ]]; then
     run_or_print "$@"
   else

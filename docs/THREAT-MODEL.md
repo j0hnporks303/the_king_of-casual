@@ -24,9 +24,12 @@ devices. It does not assume a targeted, well-resourced physical attacker.
   UDP/TCP 53 is permitted only to the resolvers chosen at apply time (IPv4,
   IPv6, or both); everything else on 53, plus DNS-over-QUIC on 853, is dropped
   and counted. DNS-over-TLS on 853 is dropped too, unless `--dns-over-tls`
-  opened it, and then only to those same resolvers. The `resolved` privacy
-  category makes systemd-resolved agree with that, so the two cannot disagree
-  into a machine that resolves nothing.
+  opened it, and then only to those same resolvers. `--nextdns <profile-id>`
+  is shorthand for NextDNS's resolvers with DNS-over-TLS on, and pins DNS at
+  the strong tier as well. Whenever resolvers are named, the firewall stage
+  writes systemd-resolved's policy from the same list, and later runs keep
+  that list until another is named, so the two cannot disagree into a machine
+  that resolves nothing.
 - **IPv6 attack surface.** From the strong tier up, IPv6 is disabled off
   loopback both in the firewall and at the kernel level, so the guarantee
   survives a firewall reload or failure rather than depending on nftables alone.
@@ -34,10 +37,15 @@ devices. It does not assume a targeted, well-resourced physical attacker.
   restricts `kptr`/`dmesg` exposure, unprivileged BPF, `ptrace` scope, and
   privileged core dumps. `unprivileged_bpf_disabled` is set to 2, not 1,
   specifically so the change remains reversible without a reboot.
-- **Crash dumps as a data-at-rest problem.** systemd-coredump writes full
-  process memory into the journal by default — a copy of whatever a process had
-  in RAM, readable by anyone who can read the journal. The `crash-reports`
-  category turns that off at both the handler and the kernel level.
+- **Crash dumps as a data-at-rest problem.** systemd-coredump keeps full process
+  memory in `/var/lib/systemd/coredump` by default, and writes the command line
+  and environment to the journal even when told to store nothing. The
+  `crash-reports` category turns off both, at boot as well as live.
+- **Logs leaving the machine.** The `log-shipping` category disables the services
+  that send or serve logs and reports rsyslog and journald forwarding. From the
+  strong tier up, new outbound connections to the syslog and journal-upload ports
+  are dropped. A shipper using HTTPS looks like browsing, and containers leave
+  through the forward chain; neither is covered by that rule.
 - **Telemetry and usage reporting.** ABRT, `dnf` countme, Plasma User Feedback,
   GeoClue, and fwupd's LVFS result reporting are each disabled by an explicit,
   named category rather than as a side effect of something else.
@@ -84,13 +92,39 @@ devices. It does not assume a targeted, well-resourced physical attacker.
   forwarded connections. Re-applying a firewall tier returns the toggle to
   off. VirtualBox NAT uses the host output path, so `tkoc vm` also disconnects
   registered VirtualBox adapters and restores their prior cable states on `on`.
-  New VirtualBox VMs need an `off` reconciliation after creation. QEMU user-mode
+  New VirtualBox VMs need an `off` reconciliation after creation. Because NAT
+  guests reach the network through their VM's host process, `on` also binds
+  every VirtualBox NAT adapter to a dedicated address on the `tkoc-vm0` dummy
+  interface; from that address the policy permits the internet and drops
+  every private range, so guests cannot reach the LAN, the router or this
+  machine's own services. Guest DNS, to whatever server the guest names, is
+  redirected to a systemd-resolved listener on that address, so guests resolve
+  through the host's pinned DNS. An adapter that cannot be bound (its VM is running)
+  is not reconnected, and a bound VM whose interface is missing is offline,
+  not open. Bridged adapters put a guest on the LAN below the host firewall
+  and are only reported. QEMU user-mode
   networking (SLIRP or passt) is still outside the network toggle. `tkoc vm off`
   also masks the VM services and blocks the KVM, VirtualBox, VMware, vhost and
   vfio-pci modules, so no hardware-accelerated guest can start at all; a guest
   emulated purely in software (QEMU TCG) still can. Guest-to-host
   traffic also needs separate review. Tightening access selectively is a
   site-specific change.
+- **Malware lab (`tkoc lab`).** Lab VMs get a single adapter on the VirtualBox
+  internal network `tkoc-lab`, whose frames pass between VMs and never reach
+  the host's network stack. Their clipboard, drag-and-drop, shared folders,
+  remote display and microphone are turned off. Their only way out is a REMnux
+  gateway VM. While its uplink's virtual cable is out, the default, INetSim
+  answers every name and every connection there, so nothing leaves. With
+  `tkoc lab uplink on`, which asks first, the gateway routes them to the
+  internet and refuses private ranges. The uplink is a NAT adapter bound to
+  `VM_SOURCE4` like any other, so the host firewall keeps even a compromised
+  gateway off the LAN and away from this machine. `tkoc vm on` never plugs the
+  uplink back in. Lab VMs share one network, so a sample can reach the other
+  lab VMs and the gateway's fake services. The gateway is the lab's single
+  point of trust: a sample that compromises it controls the lab's fake/real
+  split, but still not the cable. Escapes through VirtualBox itself (its
+  devices, or Guest Additions in the guest) are out of scope; revert lab VMs to
+  their clean snapshot after every run.
 - **Odysseus.** `tkoc odysseus on` is the narrow alternative to `tkoc vm net
   on` for one Docker Compose stack. It lets `docker0`, which image builds use,
   and the Odysseus compose network's bridges, named one by one, open
@@ -133,6 +167,25 @@ devices. It does not assume a targeted, well-resourced physical attacker.
   `--docker`, the firewall's default-deny input limits that to containers on
   this computer. `--lan` with a key requires the key for tools too. Turning
   tools on also limits llama-server's CORS to its own page.
+- **A model's own tools in `tkoc llama` (`new --mcp`, `--acp`).** The model
+  gets file and shell tools from `<agent>-mcp.py`, and `permissions.json`
+  allows, asks about or denies each call. File changes stay inside a sandbox
+  folder whatever the rules say. Commands run in bubblewrap with the whole
+  filesystem read-only except the sandbox, and `/run` (D-Bus, Docker, the ssh
+  agent) hidden. The sandbox can never contain the server folder, so the model
+  cannot rewrite its own rules. The default rules allow nearly everything,
+  including reading files anywhere and commands with network access, asking
+  only for credential paths and scans beyond this machine. Text a model reads,
+  such as a web page, can steer it into reading a file and sending it out
+  through a command. The page's prompt before each call is the human check,
+  and "always allow" removes it. `serve.py` leaves these tools out whenever
+  the server listens beyond 127.0.0.1 without an API key, and never passes
+  `--allow-unauthenticated-tools` while `extra_args` brings other server
+  tools. llama-server's built-in `--tools` are not enabled, because they act
+  outside the sandbox. The PyCharm agent (`--acp`) asks in the IDE's dialog
+  before anything beyond reading the open project, and `ask` rules go through
+  that dialog every time, so the model cannot approve itself. Calls are
+  recorded in `audit.jsonl` unless `no_logging` is on.
 - **Container-published ports.** A container runtime inserts its own DNAT rules,
   which bypass expectations set by the host firewall. `tkoc uav show containers`
   reports what is published and flags anything bound to all interfaces, but does

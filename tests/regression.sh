@@ -40,7 +40,7 @@ script_count=0
 while IFS= read -r script; do
   bash -n "$script" || fail "syntax error: $script"
   script_count=$((script_count + 1))
-done < <(find "$ROOT/tools" "$ROOT/stages" "$ROOT/tests" "$ROOT/config/dotfiles/shell.d" \
+done < <(find "$ROOT/tools" "$ROOT/stages" "$ROOT/tests" "$ROOT/config/dotfiles/shell.d" "$ROOT/config/lab" \
   -name '*.sh' -type f | sort)
 pass "$script_count shell scripts parse"
 
@@ -49,7 +49,7 @@ if command -v shellcheck >/dev/null 2>&1; then
   while IFS= read -r script; do
     shellcheck --severity=error --shell=bash "$script" >/dev/null 2>&1 \
       || { printf '[regression]   shellcheck: %s\n' "${script#"$ROOT/"}"; shellcheck_failures=$((shellcheck_failures + 1)); }
-  done < <(find "$ROOT/tools" "$ROOT/stages" -name '*.sh' -type f | sort)
+  done < <(find "$ROOT/tools" "$ROOT/stages" "$ROOT/config/lab" -name '*.sh' -type f | sort)
   (( shellcheck_failures == 0 )) || fail "$shellcheck_failures script(s) have shellcheck errors"
   pass "shellcheck reports no errors"
 else
@@ -89,7 +89,7 @@ help_scripts=(
   tools/network-learn.sh tools/network-profile.sh tools/network-watch.sh
   tools/update.sh tools/uninstall.sh tools/uav.sh tools/linker.sh
   tools/pgp.sh tools/downlock.sh tools/killall.sh tools/vm-net.sh tools/vm-host.sh
-  tools/odysseus.sh tools/llama.sh
+  tools/odysseus.sh tools/llama.sh tools/lab.sh config/lab/lab-gateway.sh
   stages/00-base.sh stages/40-hardening.sh stages/45-wireguard.sh
   stages/50-antivirus.sh stages/55-privacy.sh stages/60-ricing.sh
 )
@@ -148,8 +148,8 @@ render_tier() {
 }
 
 vanilla="$(render_tier vanilla)"
-strong="$(render_tier strong TKOC_LAN_NOISE TKOC_IPV6_OFF)"
-lockdown="$(render_tier lockdown TKOC_LAN_NOISE TKOC_IPV6_OFF TKOC_DNS_ENFORCE)"
+strong="$(render_tier strong TKOC_LAN_NOISE TKOC_LOG_EGRESS TKOC_IPV6_OFF)"
+lockdown="$(render_tier lockdown TKOC_LAN_NOISE TKOC_LOG_EGRESS TKOC_IPV6_OFF TKOC_DNS_ENFORCE)"
 pass "the firewall template renders and validates at all three tiers"
 
 # Each tier must actually differ in the ways the documentation claims.
@@ -169,6 +169,16 @@ grep -qE '^\s+meta l4proto \{ tcp, udp \} th dport 853' "$lockdown" \
   || fail "lockdown must drop DNS-over-TLS/QUIC"
 pass "each tier differs from the next exactly as documented"
 
+# Log egress is dropped from strong up, and only below the established rule, so
+# it can never touch the replies of a server another device is using.
+grep -qE '^\s+ct state new .* th dport \{ 514' "$vanilla" && fail "vanilla must not drop log egress"
+for tier in "$strong" "$lockdown"; do
+  drop="$(grep -nE '^\s+ct state new .* th dport \{ 514, 6514, 19532 \}' "$tier" | cut -d: -f1)"
+  established="$(grep -nE '^\s+ct state established,related accept' "$tier" | tail -1 | cut -d: -f1)"
+  [[ -n "$drop" ]] && (( established < drop )) || fail "log egress is not dropped below the established rule"
+done
+pass "log egress is dropped from strong up, and never on established flows"
+
 # Loopback must be accepted at every tier, or systemd-resolved's stub at
 # 127.0.0.53 stops answering and the machine cannot resolve anything.
 for tier in "$vanilla" "$strong" "$lockdown"; do
@@ -176,6 +186,24 @@ for tier in "$vanilla" "$strong" "$lockdown"; do
   grep -qE '^\s+oifname "lo" accept' "$tier" || fail "a tier does not accept loopback output"
 done
 pass "loopback is accepted at every tier"
+
+# VirtualBox NAT guests leave through host sockets, bound to VM_SOURCE4. Their
+# drop must come before the loopback accept: a connection to this machine's own
+# address leaves through loopback and would otherwise be let straight in.
+for tier in "$vanilla" "$strong" "$lockdown"; do
+  vm_drop="$(grep -nE '^\s+ip saddr \$VM_SOURCE4 ip daddr \$VM_PRIVATE4 .*drop$' "$tier" | cut -d: -f1)"
+  lo_accept="$(grep -nE '^\s+oifname "lo" accept' "$tier" | head -1 | cut -d: -f1)"
+  [[ -n "$vm_drop" && -n "$lo_accept" ]] && (( vm_drop < lo_accept )) \
+    || fail "a tier does not keep VirtualBox guests off private ranges ahead of the loopback accept"
+  grep -qE '^\s+ip saddr \$VM_SOURCE4 oifname != "lo" masquerade$' "$tier" \
+    || fail "a tier does not masquerade VirtualBox guest traffic to the internet (and only off loopback)"
+  grep -qE '^\s+ip saddr \$VM_SOURCE4 meta l4proto \{ tcp, udp \} th dport 53 dnat ip to \$VM_SOURCE4$' "$tier" \
+    || fail "a tier does not send VirtualBox guest DNS to this machine's resolver"
+  dns_accept="$(grep -nE '^\s+ip saddr \$VM_SOURCE4 ip daddr \$VM_SOURCE4 .* th sport 53 accept$' "$tier" | cut -d: -f1)"
+  [[ -n "$dns_accept" ]] && (( dns_accept < vm_drop )) \
+    || fail "a tier drops the answers to VirtualBox guest DNS"
+done
+pass "VirtualBox guests reach the internet and this machine's resolver, but no private range, at every tier"
 
 # No tier may accept inbound SSH unless the carve-out was asked for.
 for tier in "$vanilla" "$strong" "$lockdown"; do
@@ -226,6 +254,20 @@ tkoc_parse_dns_list '192.0.2.1#a.example, 192.0.2.1#a.example,2001:db8::1 192.0.
 [[ "${TKOC_DNS_ADDR4[*]}" == '192.0.2.1 192.0.2.2' && "${TKOC_DNS_ADDR6[*]}" == '2001:db8::1' ]] \
   || fail "the resolver list did not separate by family"
 pass "resolver lists are validated, split by family, and de-duplicated"
+
+for good in abc123 dac7f6 My-PC-abc123; do
+  tkoc_valid_nextdns_id "$good" || fail "a valid NextDNS profile ID was refused: $good"
+done
+for bad in '' -abc abc- abc.123 'abc 123' 'abc#x' $'abc\nDNS=9.9.9.9'; do
+  tkoc_valid_nextdns_id "$bad" && fail "a malformed NextDNS profile ID was accepted: $(printf '%q' "$bad")"
+done
+[[ "$(tkoc_nextdns_servers abc123 disabled)" \
+    == '45.90.28.0#abc123.dns.nextdns.io,45.90.30.0#abc123.dns.nextdns.io' ]] \
+  || fail "the NextDNS list at an IPv6-off tier is wrong: $(tkoc_nextdns_servers abc123 disabled)"
+tkoc_parse_dns_list "$(tkoc_nextdns_servers abc123 enabled)"
+[[ "${TKOC_DNS_ADDR4[*]}" == '45.90.28.0 45.90.30.0' && "${TKOC_DNS_ADDR6[*]}" == '2a07:a8c0:: 2a07:a8c1::' ]] \
+  || fail "the NextDNS list with IPv6 on does not parse into both families"
+pass "NextDNS profile IDs are validated and expand into a list --dns accepts"
 
 # ── 7. The sysctl template renders and validates ────────────────
 

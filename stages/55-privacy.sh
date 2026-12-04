@@ -5,7 +5,7 @@
 # TKOC_PRIVACY_LEVEL. One transaction covers the whole run, so a failure part
 # way through rolls back every category, not just the one that failed.
 #
-#   basic     remote access, telemetry, crash dumps, network discovery
+#   basic     remote access, telemetry, crash dumps, log shipping, network discovery
 #   strong    + location, KDE privacy, package manager, flatpak, firmware
 #   lockdown  + bluetooth, network services, SELinux report, resolved, sysctl
 #
@@ -34,7 +34,7 @@ PRIVACY_STATE_FILE="${TKOC_STATE_HOME}/privacy-status"
 # hardened over SSH fails fast and visibly rather than half way through.
 
 basic_categories() {
-  printf '%s\n' remote-access telemetry crash-reports discovery
+  printf '%s\n' remote-access telemetry crash-reports log-shipping discovery
 }
 strong_categories() {
   printf '%s\n' geolocation kde-privacy package-manager flatpak-portals firmware
@@ -45,7 +45,7 @@ lockdown_categories() {
 
 category_level() {
   case "$1" in
-    remote-access|telemetry|crash-reports|discovery) printf 'basic' ;;
+    remote-access|telemetry|crash-reports|log-shipping|discovery) printf 'basic' ;;
     geolocation|kde-privacy|package-manager|flatpak-portals|firmware) printf 'strong' ;;
     bluetooth|network-services|selinux|resolved|firewall-extras) printf 'lockdown' ;;
     *) printf 'unknown' ;;
@@ -63,7 +63,7 @@ Usage:
   bash stages/55-privacy.sh --status
 
 Levels:
-  basic     remote access, telemetry, crash dumps, network discovery
+  basic     remote access, telemetry, crash dumps, log shipping, network discovery
   strong    basic + location, KDE privacy, package manager, flatpak, firmware
   lockdown  strong + bluetooth, network services, SELinux, resolved, sysctl
 

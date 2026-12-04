@@ -1,12 +1,17 @@
 # tkoc llama (llamakit)
 
-Turns any local model into a llama-server you open in your browser, with its own settings and persona, and lets it search the web with DuckDuckGo.
+Turns any local model into a llama-server you open in your browser, with its own settings and persona, and lets it search the web with DuckDuckGo. Add `--mcp` and it also gets its own sandboxed file and shell tools; add `--acp` and it becomes an agent in PyCharm.
 
 ```bash
 tkoc llama list                                   # models on this machine, and your servers with their addresses
+tkoc llama new                                    # what can go after `new`, and the Ollama models you have
 tkoc llama new huihui --serve --open              # make a server for an Ollama model, start it, open it
-tkoc llama new ~/Downloads/Some-Model-Q4_K_M.gguf --name Nova --persona "You are Nova. Be brief." --serve
+tkoc llama new verb "Spaghetti Monster"           # ...and give it a title (folder: servers/spaghetti-monster)
+tkoc llama new ./Modelfile                        # from an Ollama Modelfile: its FROM, SYSTEM and PARAMETERs
+tkoc llama new ~/Downloads/Some-Model-Q4_K_M.gguf Nova --persona "You are Nova. Be brief." --serve
 tkoc llama new ggml-org/gemma-3-4b-it-GGUF:Q4_K_M # Hugging Face; downloads the first time it starts
+tkoc llama new huihui --name Nova --mcp --acp --web-serve --no-logging --serve --open
+tkoc llama new huihui --name Nova --all           # the same thing: every extra, --no-logging included
 
 tkoc llama serve nova --open                      # start (or restart) a server and open its page
 tkoc llama serve nova --at-login                  # ...and start it every time you log in
@@ -15,12 +20,13 @@ tkoc llama serve nova --lan                       # also serve it to your local 
 tkoc llama serve nova --local                     # back to this computer only
 tkoc llama serve nova --web                       # let its chat search the web (DuckDuckGo); --no-web stops it
 tkoc llama stop nova                              # stop it (and stop starting it at login)
+tkoc llama rm nova                                # delete it: asks first, and the model itself stays
 tkoc llama update                                 # install or update llama.cpp's CUDA build
 ```
 
-Server names can be shortened to any unique part (`tkoc llama serve huihui`). `tkoc llama` with nothing after it is `tkoc llama list`.
+The model comes first and the title second, but `new verb Modelfile` works too: a word that's a file on disk is the model. Server names can be shortened to any unique part (`tkoc llama serve huihui`), except by `rm`, which takes the whole name. `tkoc llama` with nothing after it is `tkoc llama list`.
 
-This folder is the tool: `llamakit.py`, the `serve.py` and `websearch.py` every server gets a copy of, and `update-llama-cpp.py`. `tkoc llama` runs `llamakit.py` through `tools/llama.sh`, which refuses to run as root, because your servers are your own systemd user services. The standalone `llamakit` command, a link in `~/.local/bin`, is the same tool under its own name.
+This folder is the tool: `llamakit.py`, the `serve.py` and `websearch.py` every server gets a copy of, `agent-mcp.py`, `agent-acp.py` and `agent-permissions.json` for servers made with `--mcp` / `--acp`, and `update-llama-cpp.py`. `tkoc llama` runs `llamakit.py` through `tools/llama.sh`, which refuses to run as root, because your servers are your own systemd user services. The standalone `llamakit` command, a link in `~/.local/bin`, is the same tool under its own name.
 
 `tkoc llama` never touches the firewall. That stays the job of `tkoc odysseus on|off` (see below).
 
@@ -39,6 +45,17 @@ Its page, llama.cpp's own chat interface, is at `http://127.0.0.1:<port>`. The f
 | `websearch.py` | The web search tools (see [Web search](#web-search)). |
 | `llama-<name>.service` | The systemd unit `tkoc llama serve` uses. |
 | `README.md` | The model's facts, and every setting explained. |
+
+With `--mcp` (and `--acp`), where `<agent>` is a short name taken from the model's name (`nova`, `huihui`, `elliot`):
+
+| File | What it is |
+|---|---|
+| `<agent>-mcp.py` | The model's own tools, `<agent>_read_file`, `<agent>_run_command` and eight more, as an MCP server (see [Its own tools](#its-own-tools)). |
+| `permissions.json` | What those tools may do: rules that allow, ask about or deny each call. |
+| `mcp.json` | How llama-server starts `<agent>-mcp.py`. |
+| `workspace/` | The sandbox: the only place the tools can change anything. |
+| `audit.jsonl` | Every tool call, unless `--no-logging`. |
+| `<agent>-acp.py` | The same model and tools as an agent in PyCharm (see [In PyCharm](#in-pycharm)). |
 
 ## Web search
 
@@ -66,6 +83,43 @@ How it works:
 - llama-server won't offer tools beyond 127.0.0.1 without an API key unless it's told the network is trusted. So a `--docker` server, or `--lan --no-key`, also gets `--allow-unauthenticated-tools`. Whoever can reach the server can then run the two web tools too, and nothing else. With `--docker`, that is containers on this computer, because the tkoc firewall keeps the LAN out.
 
 `tkoc llama serve <name>` keeps `serve.py`, `websearch.py` and the persona lines in `chat-template.jinja` current with this folder, so put your own changes in `config.json` and `persona.md`.
+
+## From a Modelfile
+
+`tkoc llama new <Modelfile>` (or the folder it's in) makes the server an Ollama Modelfile describes, without going through `ollama create`:
+
+- **FROM** is the model: an Ollama model (`FROM verb`, `FROM hf.co/org/repo:Q4_K_M`), or a `.gguf` file, relative to the Modelfile. A `hf.co/...` model Ollama doesn't have is downloaded by llama-server on first start instead.
+- **SYSTEM** becomes `persona.md`.
+- **PARAMETER** `temperature`, `top_p`, `top_k`, `min_p`, `repeat_penalty` and `presence_penalty` become the sampling settings, and `num_ctx` the context size (`--ctx` overrides it).
+- **The title** defaults to the Modelfile's folder (`personas/verb/Modelfile` → `verb`) or its name (`cripmac-sharp.Modelfile` → `cripmac-sharp`).
+- What llama-server has no use for is listed as skipped, never dropped silently: `PARAMETER stop` and the rest, `TEMPLATE` (llama-server uses the model's own chat template), `ADAPTER`, `MESSAGE`.
+
+The server's README remembers the Modelfile, so its rebuild command re-reads it. A rebuild keeps your `persona.md`, though, and says so when the Modelfile's SYSTEM has changed since: delete `persona.md` and rebuild to take the new one.
+
+Ollama 0.40 and later keep their models in `manifests-v2/`; `tkoc llama` reads that and the older `manifests/`, so everything `ollama list` shows can be a MODEL or a FROM.
+
+## Its own tools
+
+`tkoc llama new <model> --mcp` gives the model ten tools of its own in the web page's chat, from `<agent>-mcp.py`: list, read, write and edit files, make folders, copy, move and delete, run a command, and move its sandbox. The file name is the tools' prefix, so `nova-mcp.py` gives `nova_read_file` and so on.
+
+- **The sandbox** is `workspace/` in the server folder (`workspace.root` in `permissions.json`). File changes stay inside it whatever the rules say. Commands run in bubblewrap: they can read the whole computer but change only the sandbox, and `/run` (D-Bus, Docker, the ssh agent) is hidden. The sandbox can never contain the server folder, so the model can't edit its own rules.
+- **`permissions.json`** decides each call. Its rules are checked top to bottom and the first match wins. `allow` runs the call. `deny` refuses it and the model is told which rule did. `ask` makes the model show you the request in the chat and repeat the call with `approved: true` after you say yes. It can't skip that question, because `approved` only counts for a call that has already asked.
+- **It starts with everything on**, like the hand-made Elliot it comes from: reads anywhere, any command inside bubblewrap. Credential files and scans beyond this computer ask first. Narrow it by dropping tools from `tools`, flipping rules to `ask` or `deny`, or copying `_strictDenyList` into `denyCommandsContaining`. `./<agent>-mcp.py --check` validates the file and prints what the model is told.
+- **The page asks before every tool call** as well, so don't "always allow" a tool whose asks you care about.
+- **A new persona learns the tools**: the generated `persona.md` explains them and how to ask for approval. A persona you wrote yourself, or one a rebuild keeps, is left alone.
+- **Only while local or keyed.** `serve.py` leaves these tools out when the server listens beyond this computer without an API key (`--docker`, `--lan --no-key`), since anyone reaching it could run them. llama-server's own built-in tools (`--tools`) aren't turned on: they act anywhere as you, outside the sandbox and the rules. Add them to `extra_args` yourself if you want them.
+- **`--no-logging`** keeps tool calls out of `audit.jsonl`, and the server's output out of the journal once the model has loaded. The start-up stays, because no chat exists yet and it's the only way to see why a model won't load. An `audit.jsonl` from before is left where it is, and `new` and `serve` tell you how to delete it.
+
+To add the tools to a server you already have, rebuild it: `tkoc llama new <model> -o <its folder> --force --mcp`. That keeps its persona, `permissions.json` and `mcp.json` if they're there, so the hand-made Elliot-style folders carry on as they are.
+
+## In PyCharm
+
+`--acp` (which brings `--mcp` with it) adds `<agent>-acp.py` and registers it in `~/.jetbrains/acp.json`, next to whatever agents are there already. The model then shows up in PyCharm's AI chat (and the other JetBrains IDEs'), under the server's name.
+
+- It talks to the running server: `tkoc llama serve <name>` first. It never starts it itself.
+- The sandbox is the project you have open. A project that contains the server folder is refused.
+- Reading files in the project runs straight away. Everything else asks in PyCharm's own dialog, which is also what approves `ask` rules, every time, so the model can't approve itself.
+- To remove it, delete its entry from `~/.jetbrains/acp.json`.
 
 ## In Odysseus (or any Docker container)
 
@@ -95,13 +149,25 @@ Odysseus sends its own system prompt, so `persona.md` applies to Odysseus chats 
 
 The connection is plain HTTP, so treat the key as protection against casual use on your own network, not on networks you don't trust.
 
+## Deleting one
+
+`tkoc llama rm nova` (or `-rm`, or `remove`) shows what it will do and asks before it does it:
+
+- **It stops the server** and takes its unit out of systemd, along with the start-at-login link.
+- **It takes the agent out of PyCharm**, removing its entry from `~/.jetbrains/acp.json`.
+- **It deletes the server folder**, with everything in it: `persona.md`, `audit.jsonl`, the `workspace/` sandbox, and any server folder copied inside it.
+
+The model is never deleted, because other servers often share it. `rm` says which ones do. A sandbox that `permissions.json` places outside the folder also stays. The journal keeps the lines the server logged; it can't forget a single service's lines, so they go when the journal ages them out. `--yes` skips the question.
+
+`rm` takes a server's whole folder name, title or path, never part of one. If a folder was deleted by hand, `tkoc llama list` names the units and PyCharm agents it left behind, and `rm` with its name clears them away.
+
 ## Persona
 
 The server itself adds `persona.md` as the system prompt to any chat that doesn't bring its own, followed by today's date (`Today is Tuesday, November 17, 2026.`) so the model knows what "recent" means when it searches. That covers new chats on the web page and requests from other apps. A system prompt set in the page's settings, or sent by another app, replaces it for that chat.
 
 After editing `persona.md`, run `tkoc llama serve <name>` to restart with it.
 
-The default persona is the system prompt that came with the Ollama model, or `--persona` / `--persona-file`, or a short generic one.
+The default persona is `--persona` / `--persona-file`, or else the Modelfile's SYSTEM, the system prompt that came with the Ollama model, or a short generic one.
 
 ## What it fills in for you
 
@@ -141,7 +207,9 @@ On the RTX 3090 the 27B Qwen model generates about 41 tokens per second. It read
 ## Options for `new`
 
 ```
---name NAME          folder name, API model name, and "You are NAME" in the default persona
+TITLE (2nd word)     what to call it: the folder, the API model name, the PyCharm agent, and "You are TITLE"
+                     in the default persona. Quote it if it has spaces. --title or --name work too
+--model MODEL        the same as giving MODEL first
 --persona TEXT       system prompt text
 --persona-file FILE  read the system prompt from a file
 --port N             port to serve on
@@ -153,7 +221,13 @@ On the RTX 3090 the 27B Qwen model generates about 41 tokens per second. It read
 --at-login           start it now and at every login
 --docker             let Docker containers on this computer (Odysseus) use it too
 --lan [--no-key]     serve it to your local network too (with an API key unless --no-key)
+--web-serve, --web   let its chat search the web (the default; turns it back on in a rebuild)
 --no-web             leave out web search
+--no-logging         keep chats out of the journal (only the start-up is logged) and tool calls out of audit.jsonl
+                     (`serve` takes it too; --logging undoes it)
+--mcp                its own sandboxed file and shell tools, checked against permissions.json
+--acp                an agent in PyCharm's AI chat; implies --mcp
+--all                --mcp --acp --web-serve --no-logging --serve --open (add --no-web to leave web search out)
 ```
 
 To remove a server: `tkoc llama stop <name>`, then delete its folder.

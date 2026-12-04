@@ -6,22 +6,32 @@ hc_category_begin "$@"
 
 hdr "DNS resolution"
 
-if ! unit_exists systemd-resolved.service; then
+_root="${TKOC_TEST_ROOT:-}"
+
+# A test root stages the drop-in whether or not this machine runs resolved, so
+# the tests can see what would be written.
+if [[ -z "$_root" ]] && ! unit_exists systemd-resolved.service; then
   skip "systemd-resolved is not installed; DNS is handled elsewhere"
   tally_skip
   summary
   exit 0
 fi
 
-_root="${TKOC_TEST_ROOT:-}"
-
-# At the lockdown tier the firewall pins port 53 to the resolvers given with
-# --dns, and drops DNS-over-TLS on 853 unless --dns-over-tls opened it to those
-# same resolvers. Resolved has to agree with both, or every lookup goes to a
-# resolver or a port the firewall then drops, and name resolution simply stops.
-# `tkoc harden` hands both stages the same values; that is the dependable way
-# to keep them in step.
+# When the firewall pins DNS, port 53 is open only to the resolvers named with
+# --dns or --nextdns, and DNS-over-TLS on 853 is dropped unless --dns-over-tls
+# opened it to those same resolvers. Resolved has to agree with both, or every
+# lookup goes to a resolver or a port the firewall then drops, and name
+# resolution simply stops. So the firewall stage runs this category itself
+# whenever it pins named resolvers, at any tier; the privacy stage runs it
+# only at its lockdown level.
 #
+# A run that names no resolver keeps the ones a previous run named. Writing
+# the policy without them would hand resolution back to whatever DHCP gave
+# out, while the firewall stayed pinned to the old list.
+if [[ -z "${ROUTER_DNS:-}${TKOC_DNS4:-}" ]] && tkoc_adopt_saved_dns; then
+  step "keeping the resolvers named last time: $ROUTER_DNS"
+fi
+
 # Every setting below is the operator's to choose. The defaults -- plain DNS,
 # DNSSEC when the resolver supports it -- are the ones that work behind any
 # resolver; stricter choices are offered, never assumed.
@@ -32,7 +42,7 @@ tkoc_valid_dns_over_tls "$_dot" \
 tkoc_valid_dnssec "$_dnssec" \
   || die "TKOC_DNSSEC must be yes, allow-downgrade, or no, got: $_dnssec"
 
-_conf="# Managed by tkoc: resolution policy matching the lockdown firewall tier.
+_conf="# Managed by tkoc: resolution policy matching the firewall's DNS pin.
 [Resolve]
 DNSOverTLS=$_dot
 DNSSEC=$_dnssec
@@ -61,10 +71,16 @@ if [[ "$_dnssec" == yes ]]; then
 fi
 unset _dns _dot _dnssec
 
-hc_drop_in "$_root"/etc/systemd/resolved.conf.d 90-tkoc-lockdown.conf "$_conf" "resolved policy"
-unset _conf _root
+# resolved.conf.d is configuration, not a unit directory: the restart below is
+# what applies it, and a daemon-reload would only ask for a password for nothing.
+hc_drop_in "$_root$TKOC_RESOLVED_DROP_IN_DIR" "$TKOC_RESOLVED_DROP_IN" "$_conf" "resolved policy" none
+unset _conf
 
-if unit_active systemd-resolved.service && tkoc_bool_enabled TKOC_DRY_RUN disabled; then
+if [[ -n "$_root" ]]; then
+  # Under a test root, run_root drops sudo but still runs the command, which
+  # would restart this machine's real resolver.
+  skip "test root: systemd-resolved not restarted"
+elif unit_active systemd-resolved.service && tkoc_bool_enabled TKOC_DRY_RUN disabled; then
   # The run_root preview line is swallowed by the redirect below, so say it here
   # rather than reporting a restart that never happened.
   step "[dry-run] would restart systemd-resolved"
@@ -73,5 +89,6 @@ elif unit_active systemd-resolved.service; then
     && ok "restarted systemd-resolved" \
     || wrn "could not restart systemd-resolved; the policy applies at next boot"
 fi
+unset _root
 
 summary

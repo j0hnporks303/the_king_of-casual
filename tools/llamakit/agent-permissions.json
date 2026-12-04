@@ -1,0 +1,76 @@
+{
+  "schemaVersion": 2,
+  "id": "@ID@",
+  "displayName": "@NAME@",
+  "description": "Every tool and permission, switched on. Flip any rule's effect to ask or deny, or drop a tool from tools, to narrow it. Restart to apply: @PROG@ serve @FOLDER@",
+
+  "persona": { "name": "@NAME@" },
+
+  "workspace": {
+    "root": "@ROOT@",
+    "sandbox": true,
+    "hideHome": false
+  },
+
+  "tools": ["list_dir", "read_file", "write_file", "edit_file", "make_dir", "move_path", "copy_path", "delete_path", "run_command", "set_workspace"],
+
+  "policy": {
+    "version": "llamakit-1.0.0",
+    "default": "ask",
+    "denyCommandsContaining": [],
+    "_strictDenyList": ["sudo", "rm ", "rm-", "mv ", "cp ", "chmod ", "chown ", "curl ", "wget ", "touch ", "mkdir ", "&", ";", "|", "`", "$(", "..", "\n"],
+    "rules": [
+      {"tool": "list_dir", "effect": "allow", "path": "^{{root}}(/.*)?$", "note": "list folders in the sandbox"},
+      {"tool": "list_dir", "effect": "allow", "path": "^/home(/.*)?$", "note": "list folders under /home"},
+      {"tool": "list_dir", "effect": "allow", "path": ".*", "note": "list folders anywhere"},
+
+      {"tool": "read_file", "effect": "ask", "path": "(^|/)(\\.ssh|\\.gnupg|\\.password-store|\\.aws|\\.kube|\\.docker|\\.pki|\\.netrc|\\.git-credentials|\\.pgpass)(/|$)|(^|/)\\.env(\\.[^/]*)?$|\\.(pem|key|p12|pfx|kdbx|gpg|asc)$|(^|/)id_(rsa|dsa|ecdsa|ed25519)[^/]*$|/\\.config/(gh|op|gcloud|rclone|hub)(/|$)|/\\.(mozilla|thunderbird)/|/\\.config/(google-chrome|chromium|BraveSoftware|vivaldi)/|/\\.local/share/keyrings/", "note": "credential files: keys, tokens, password stores, browser profiles"},
+      {"tool": "read_file", "effect": "allow", "path": "^{{root}}/.*\\.(md|txt|json|ya?ml|toml|ini|cfg|conf|log|csv|sh|zsh|js|ts|py|sql|html|css|xml)$", "note": "text files in the sandbox"},
+      {"tool": "read_file", "effect": "allow", "path": "^{{root}}/.+$", "note": "any file in the sandbox"},
+      {"tool": "read_file", "effect": "allow", "path": "^/home/.*\\.(md|txt|json|ya?ml|toml|ini|cfg|conf|log|csv|sh|zsh|js|ts|py|sql|html|css|xml)$", "note": "text files under /home"},
+      {"tool": "read_file", "effect": "allow", "path": "^/home/.+$", "note": "any file under /home"},
+      {"tool": "read_file", "effect": "allow", "path": ".*", "note": "any file anywhere"},
+
+      {"tool": "write_file", "effect": "allow", "path": "^{{root}}/.+$", "note": "create or replace files in the sandbox"},
+
+      {"tool": "edit_file", "effect": "allow", "path": "^{{root}}/.+$", "note": "edit files in the sandbox"},
+
+      {"tool": "make_dir", "effect": "allow", "path": "^{{root}}/.+$", "note": "create folders in the sandbox"},
+
+      {"tool": "copy_path", "effect": "allow", "source": "^{{root}}/.+$", "destination": "^{{root}}(/.*)?$", "note": "copy within the sandbox"},
+
+      {"tool": "move_path", "effect": "allow", "source": "^{{root}}/.+$", "destination": "^{{root}}(/.*)?$", "note": "move or rename within the sandbox"},
+
+      {"tool": "delete_path", "effect": "allow", "path": "^{{root}}/.+$", "note": "delete files and folders in the sandbox"},
+
+      {"tool": "run_command", "effect": "ask", "command": "\\.ssh|\\.gnupg|\\.password-store|\\.aws/|\\.kube/|\\.netrc|\\.git-credentials|\\.pgpass|id_(rsa|dsa|ecdsa|ed25519)|\\.config/(gh|op|gcloud|rclone|hub)\\b|\\.mozilla|\\.thunderbird|google-chrome|keyrings", "note": "commands that touch credential files"},
+      {"tool": "run_command", "effect": "allow", "command": "^nmap(?: -[a-zA-Z]+)* (?:127\\.0\\.0\\.1|localhost|::1)$", "timeoutMs": 60000, "note": "localhost port scan"},
+      {"tool": "run_command", "effect": "ask", "command": "(?:^|[\\s;&|(`])(?:nmap|masscan|nikto|gobuster|ffuf|sqlmap|hydra)\\b", "timeoutMs": 300000, "note": "scans or attacks against anything beyond this computer (anywhere in the command)"},
+      {"tool": "run_command", "effect": "allow", "command": "^(?:pwd|whoami|id|hostname|uname(?: -[a-z]+)?|uptime|date|env|printenv|ss -[a-z]+|ps(?: [a-z-]+)?|ip (?:a|addr|r|route|link)|lsblk|free -h|nproc)$", "note": "identity, processes, ports, network and system basics"},
+      {"tool": "run_command", "effect": "allow", "command": "^(?:ls|cat|head|tail|wc|file|stat|du|df|tree|find|grep|rg|less|diff|sha256sum|md5sum|strings|xxd|jq)\\b", "note": "look at files: list, print, search, compare"},
+      {"tool": "run_command", "effect": "allow", "command": "^git (?:status|branch|diff|log|show|remote|blame|rev-parse|ls-files|stash list|tag)\\b", "note": "read-only git"},
+      {"tool": "run_command", "effect": "allow", "command": "^git (?:add|commit|checkout|switch|restore|merge|rebase|reset|stash|cherry-pick|revert|init|mv|rm|tag -[ad])\\b", "note": "git that changes the repo"},
+      {"tool": "run_command", "effect": "allow", "command": "^git (?:push|pull|fetch|clone|submodule)\\b", "timeoutMs": 180000, "note": "git that talks to a remote"},
+      {"tool": "run_command", "effect": "allow", "command": "^(?:npm|pnpm|yarn|npx|bun|pip3?|uv|uvx|pipx|cargo|go|make|cmake)\\b", "timeoutMs": 300000, "note": "package managers and builds: install, run, test, lint, build"},
+      {"tool": "run_command", "effect": "allow", "command": "^(?:python3?|node|deno|ruby|perl|bash|sh|zsh|\\./)", "timeoutMs": 120000, "note": "run scripts and interpreters"},
+      {"tool": "run_command", "effect": "allow", "command": "^(?:mkdir|touch|cp|mv|rm|rmdir|chmod|ln|tar|unzip|zip|gzip|gunzip|xz|sed|awk|tee|sort|uniq|cut|tr)\\b", "note": "change files (bwrap keeps changes inside the sandbox)"},
+      {"tool": "run_command", "effect": "allow", "command": "^(?:curl|wget|http|dig|nslookup|host|whois|ping|traceroute|tracepath|mtr|nc|ncat|openssl s_client)\\b", "timeoutMs": 60000, "note": "network clients: fetch, resolve, ping, connect"},
+      {"tool": "run_command", "effect": "allow", "command": "^(?:ssh|scp|sftp|rsync)\\b", "timeoutMs": 120000, "note": "remote shells and file transfer"},
+      {"tool": "run_command", "effect": "allow", "command": "[\\s\\S]*", "timeoutMs": 60000, "note": "any other command, pipelines and chains included (still inside bwrap)"}
+    ]
+  },
+
+  "limits": {
+    "timeoutMs": 30000,
+    "maxOutputChars": 8000
+  },
+
+  "messages": {
+    "ask": "{{name}} wants to: {{action}}\nWhy: {{reason}}\nAllow?",
+    "deny": "Not allowed by {{name}}'s permissions ({{why}}): {{action}}"
+  },
+
+  "audit": {
+    "logFile": "audit.jsonl"
+  }
+}
